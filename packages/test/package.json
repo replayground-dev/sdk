@@ -1,0 +1,33 @@
+{
+  "name": "@replayground/test",
+  "version": "0.1.0",
+  "description": "Runs a job that Replayground saved as a test, with Vitest or node:test.",
+  "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/test#readme",
+  "bugs": "https://github.com/replayground-dev/sdk/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/replayground-dev/sdk.git",
+    "directory": "packages/test"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@replayground/protocol": "workspace:*",
+    "@replayground/sdk": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}
