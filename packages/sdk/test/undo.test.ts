@@ -8,9 +8,14 @@ const connectionString =
   process.env['TEST_DATABASE_URL'] ?? 'postgres://test:test@127.0.0.1:55433/test';
 const db = new pg.Client({ connectionString });
 await db.connect();
+let failures = 0;
 canChange(
   'test',
   async (mode, work) => {
+    if (failures > 0) {
+      failures -= 1;
+      throw new Error('relation "undo.gone" does not exist');
+    }
     const client = new pg.Client({ connectionString });
     await client.connect();
     try {
@@ -107,6 +112,16 @@ test('puts back a row whose unique value a new row took', async () => {
     'delete from undo.members where team_id = 2',
     "insert into undo.members (team_id, email, seat) values (2, 'new@acme.test', 1)",
   );
+  assert.ok(found);
+  await undo(found.undo);
+  assert.equal(await dump(), before);
+});
+
+test('reads the tables again when one was dropped in the middle', async () => {
+  const before = await dump();
+  failures = 2;
+  const found = await replay('delete from undo.logs');
+  assert.equal(failures, 0);
   assert.ok(found);
   await undo(found.undo);
   assert.equal(await dump(), before);

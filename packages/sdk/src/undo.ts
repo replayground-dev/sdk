@@ -17,6 +17,7 @@ const MAX_TOTAL_BYTES = 48_000_000;
 const MAX_CHANGES = 5000;
 const MAX_SEALED = 8_000_000;
 const WAIT_MS = 4000;
+const MAX_TRIES = 5;
 
 let transact: { readonly key: string; readonly run: Transact } | undefined;
 let isFromWork = false;
@@ -166,6 +167,16 @@ async function readRowsOf(query: Query, table: Table): Promise<Rows> {
 
 async function readBefore(run: Transact): Promise<Before | undefined> {
   const deadline = Date.now() + WAIT_MS;
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await readAll(run, deadline);
+    } catch (error) {
+      // A table can be dropped between the list and its turn, such as by a migration or a test.
+      if (tries === MAX_TRIES || Date.now() > deadline) throw error;
+    }
+  }
+}
+function readAll(run: Transact, deadline: number): Promise<Before | undefined> {
   return run('isolation level repeatable read read only', async (query) => {
     await query(`set local statement_timeout = ${WAIT_MS}`, []);
     const tables = await readTables(query);
