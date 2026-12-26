@@ -1,0 +1,29 @@
+{
+  "name": "@replayground/protocol",
+  "version": "0.1.0",
+  "description": "Message types shared by the Replayground SDK and the local server.",
+  "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/protocol#readme",
+  "bugs": "https://github.com/replayground-dev/sdk/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/replayground-dev/sdk.git",
+    "directory": "packages/protocol"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}
