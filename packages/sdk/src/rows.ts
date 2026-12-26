@@ -30,7 +30,7 @@ export const quoteTable = (key: string): string => key.split('.').map(quote).joi
 
 /** Words, names, quoted text and brackets. Everything else is a single character. */
 const TOKEN =
-  /'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\/|[a-z_][\w$]*|\$\d+|\d[\w.]*|[\s\S]/giu;
+  /'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n\r]*|\/\*[\s\S]*?\*\/|[a-z_][\w$]*|\$\d+|\d[\w.]*|[\s\S]/giu;
 const END_OF_FROM = new Set([
   'where',
   'group',
@@ -98,13 +98,15 @@ const HARMLESS = new Set(
   array_position array_to_string cardinality generate_series`.split(/\s+/u),
 );
 export const isHarmlessCall = (word: string): boolean => HARMLESS.has(word);
+const DISGUISED = /[\\\0]|\$(?:[a-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$|u&["']/iu;
 /**
  * Whether this can only read. Recorded SQL may have come from a stranger, so whatever is not
  * understood is not asked. The query also runs in a read-only transaction.
  */
 function isPlain(sql: string): boolean {
-  // Backslashes and dollar quotes change where a text ends, and brackets of comments can nest.
-  if (sql.length > MAX_SQL || /[\\\0]|\$[a-z_]*\$/iu.test(sql)) return false;
+  // Backslashes, dollar quotes and `U&` change what a text or a name says, and brackets of
+  // comments can nest.
+  if (sql.length > MAX_SQL || DISGUISED.test(sql)) return false;
   let depth = 0;
   let before: string | undefined;
   for (const { 0: text } of sql.matchAll(TOKEN)) {
@@ -119,7 +121,8 @@ function isPlain(sql: string): boolean {
     if (/^"?pg_|^"?information_schema/u.test(word) || word === 'into') return false;
     if (text === '(') {
       depth += 1;
-      if (before !== undefined && /^["a-z_]/u.test(before) && !HARMLESS.has(before)) return false;
+      if (before !== undefined && /^["a-z_\u0080-\uffff]/u.test(before) && !HARMLESS.has(before))
+        return false;
     } else if (text === ')') depth -= 1;
     if (depth < 0) return false;
     // `other.lower(…)` is not the `lower` that is known to be harmless.
