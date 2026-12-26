@@ -247,6 +247,25 @@ const noAnswer = (url: URL): TypeError =>
     `Replayground held a call to ${url.host}${url.pathname}, but has no recorded answer for it.`,
   );
 
+interface UndiciRequest {
+  readonly origin: unknown;
+  readonly path: string;
+  aborted: boolean;
+  /** Undici 7, and Node 24 and 25. */
+  onError?(error: Error): void;
+  /** Undici 8, and Node 26. The first one also works for a request that has no connection yet. */
+  onQueuedAbort?(error: Error): void;
+  onResponseError?(error: Error): void;
+}
+/** Ends a request before anything is sent. An error thrown here would end the app instead. */
+function stop(request: UndiciRequest, error: Error): void {
+  if (request.onQueuedAbort !== undefined) request.onQueuedAbort(error);
+  else if (request.onResponseError !== undefined) request.onResponseError(error);
+  else if (request.onError !== undefined) request.onError(error);
+  // A version that renamed them again. A call that never ends is better than one that is sent.
+  else request.aborted = true;
+}
+
 /**
  * Answers from the recording during a held replay. `fetch` is only replaced once such a replay
  * is asked for, and every other call still goes straight through.
@@ -258,14 +277,8 @@ export function holdFetch(): void {
     // function below. They cannot be answered, but they can be stopped before anything is sent.
     subscribe('undici:request:create', (message) => {
       if (current()?.hold === undefined) return;
-      const { request } = message as {
-        readonly request: {
-          readonly origin: unknown;
-          readonly path: string;
-          onError(error: Error): void;
-        };
-      };
-      request.onError(noAnswer(new URL(request.path, String(request.origin))));
+      const { request } = message as { readonly request: UndiciRequest };
+      stop(request, noAnswer(new URL(request.path, String(request.origin))));
     });
     const original = globalThis.fetch;
     globalThis.fetch = async function replaygroundFetch(input, init) {
