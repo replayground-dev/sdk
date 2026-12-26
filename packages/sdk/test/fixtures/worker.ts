@@ -2,6 +2,7 @@
 // `ROLE` splits the app into a web process and a worker process.
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { Queue, Worker } from 'bullmq';
 
 const redis = new URL(process.env['TEST_REDIS_URL'] ?? 'redis://127.0.0.1:56380');
@@ -17,11 +18,13 @@ if (role !== 'web') {
   const autorun = process.env['AUTORUN'] !== 'false';
   const worker = new Worker(
     name,
-    async () => {
-      if (!isFirst) return 'done';
-      isFirst = false;
-      throw new Error('Not yet');
-    },
+    process.env['PROCESSOR'] === 'file'
+      ? fileURLToPath(new URL('processor.cjs', import.meta.url))
+      : async () => {
+          if (!isFirst) return 'done';
+          isFirst = false;
+          throw new Error('Not yet');
+        },
     { ...options, autorun },
   );
   if (!autorun) setTimeout(() => void worker.run(), 100);

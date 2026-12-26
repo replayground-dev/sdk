@@ -147,6 +147,14 @@ export const isProduction = (): boolean =>
 export const now = (): number => performance.now();
 export const isRecording = (): boolean => recording;
 export const current = (): Note | undefined => storage.getStore();
+/**
+ * Whether a hook has nothing to do. A held replay goes on being held when recording is paused or
+ * the window closes in the middle of it, because what it promised not to send must stay here.
+ */
+export function isIdle(): boolean {
+  const note = storage.getStore();
+  return note === undefined || (!recording && note.hold === undefined);
+}
 export const enter = (note: Note | undefined): void => storage.enterWith(note);
 /** Work of the SDK itself, which belongs to no step. */
 export const outside = <T>(work: () => T): T => storage.run(undefined, work);
@@ -191,7 +199,7 @@ export function takeHold(key: string): Hold | undefined {
 }
 
 /** Stops for good. The app must keep working whatever goes wrong in here. */
-function turnOff(): void {
+export function turnOff(): void {
   failed = true;
   recording = false;
   waiting = [];

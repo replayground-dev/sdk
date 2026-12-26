@@ -68,6 +68,42 @@ cases.forEach(([title, env, roles], index) => {
   });
 });
 
+test('refuses to hold a job whose code runs in a process of its own', async () => {
+  const name = `file-${process.pid}`;
+  const app = await startApp('worker.ts', {
+    env: { PROCESSOR: 'file', QUEUE_NAME: name },
+    server: port,
+  });
+  try {
+    await until(
+      () => [...server.processes.values()].some(({ queues }) => queues.includes(`bull:${name}`)),
+      'the worker',
+    );
+    await fetch(`http://127.0.0.1:${app.port}/`);
+    const first = await until(
+      () => server.all('job').find(({ job }) => job?.queue === name),
+      'the first attempt',
+    );
+    assert.ok(first.job);
+    server.send({
+      command: { commandId: name, hold: [], job: first.job, kind: 'job' },
+      type: 'replay',
+    });
+    const result = await until(
+      () => server.results.find(({ commandId }) => commandId === name),
+      'the answer',
+    );
+    assert.equal(result.ok, false);
+    assert.match(result.message ?? '', /process of its own/u);
+    assert.equal(server.all('job').filter(({ job }) => job?.queue === name).length, 1);
+  } finally {
+    await app.stop();
+    const queue = new Queue(name, { connection });
+    await queue.obliterate({ force: true });
+    await queue.close();
+  }
+});
+
 test('a replay that comes after the queue tried again by itself runs nothing', async () => {
   const name = `again-${process.pid}`;
   const app = await startApp('worker.ts', {

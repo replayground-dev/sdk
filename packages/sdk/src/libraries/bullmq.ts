@@ -6,6 +6,8 @@ import {
   fail,
   handleReplays,
   hold,
+  isHolding,
+  isIdle,
   isRecording,
   jobRef,
   json,
@@ -28,7 +30,7 @@ interface Job {
   readonly name: string;
   readonly data: unknown;
   readonly attemptsMade: number;
-  readonly opts: { readonly attempts?: number; readonly delay?: number };
+  readonly opts: { attempts?: number; readonly delay?: number };
   readonly delay?: number;
   readonly finishedOn?: number;
   getState(): Promise<string>;
@@ -47,6 +49,8 @@ interface JobClass {
 }
 interface Worker extends Owner {
   readonly Job: JobClass;
+  /** Only there when the job's code is a file that BullMQ runs in another process or thread. */
+  readonly childPool?: unknown;
   callProcessJob(job: Job, ...rest: unknown[]): Promise<unknown>;
   waitUntilReady(...args: unknown[]): Promise<unknown>;
   run(...args: unknown[]): Promise<unknown>;
@@ -101,8 +105,7 @@ function keepOut(note: Note<Queued, string>, name: string, data: unknown): Job {
 export function watchJobs(library: JobClass): void {
   const { create, createBulk } = library;
   library.create = function replaygroundCreate(queue, name, data, options) {
-    if (!isRecording() || current() === undefined)
-      return create.call(this, queue, name, data, options);
+    if (isIdle()) return create.call(this, queue, name, data, options);
     const note = enqueue(queue, name, data);
     if (note.hold !== undefined) return Promise.resolve(keepOut(note, name, data));
     const created = create.call(this, queue, name, data, options);
@@ -113,7 +116,7 @@ export function watchJobs(library: JobClass): void {
     return created;
   };
   library.createBulk = function replaygroundCreateBulk(queue, jobs) {
-    if (!isRecording() || current() === undefined) return createBulk.call(this, queue, jobs);
+    if (isIdle()) return createBulk.call(this, queue, jobs);
     const notes = jobs.map(({ name, data }) => enqueue(queue, name, data));
     if (notes[0]?.hold !== undefined)
       return Promise.resolve(
@@ -213,6 +216,10 @@ async function replay(command: JobCommand): Promise<void> {
     const worker = workers.get(keyOf(ref));
     if (worker === undefined)
       throw new Error(`No worker for the queue "${ref.queue}" is running here.`);
+    if (responses !== undefined && worker.childPool !== undefined)
+      throw new Error(
+        'The code of this job runs in a process of its own, where nothing can be held back. Nothing was run. To run it for real, replay it with sending turned on.',
+      );
     const job = await worker.Job.fromId(worker, ref.id);
     if (command.track === true) await track(key);
     if (create !== undefined) {
@@ -282,18 +289,23 @@ export function watchWorker(library: { readonly prototype: Worker }): void {
   };
 
   library.prototype.callProcessJob = function replaygroundProcess(job, ...rest) {
-    if (!isRecording()) return callProcessJob.call(this, job, ...rest);
+    if (!isRecording() && !isHolding()) return callProcessJob.call(this, job, ...rest);
+    const ref = jobRef(this, job.id);
+    const key = `${keyOf(ref)}:${ref.id}`;
+    const held = takeHold(key);
+    if (!isRecording() && held === undefined) return callProcessJob.call(this, job, ...rest);
+    // The queue would run a failed job again by itself, and send everything for real.
+    if (held !== undefined) job.opts.attempts = job.attemptsMade + 1;
     const attempt: Attempt = {
       attempt: job.attemptsMade + 1,
       attempts: job.opts.attempts ?? 1,
       data: json(job.data),
       job,
       name: job.name,
-      ref: jobRef(this, job.id),
+      ref,
     };
     const note = begin('job', attempt, packAttempt, true);
-    const key = `${keyOf(attempt.ref)}:${attempt.ref.id}`;
-    note.hold = takeHold(key);
+    note.hold = held;
     const tracker = takeTracker(key);
     note.tracker = tracker;
     try {
