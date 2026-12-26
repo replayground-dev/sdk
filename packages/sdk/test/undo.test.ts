@@ -121,6 +121,45 @@ test('undoes nothing when a row changed since', async () => {
   assert.equal(await dump(), now);
 });
 
+test('undoes nothing when a newer row points at an added one', async () => {
+  const found = await replay("insert into undo.teams values (3, 'New')");
+  assert.ok(found);
+  await db.query("insert into undo.members (team_id, email) values (3, 'late@acme.test')");
+  const now = await dump();
+  await assert.rejects(undo(found.undo), /undo\.members points at a row/u);
+  assert.equal(await dump(), now);
+});
+
+test('keeps the null of JSON apart from the null of the database', async () => {
+  await db.query("update undo.members set about = 'null' where team_id = 2");
+  const before = await dump();
+  const nulls = async (): Promise<unknown> =>
+    (await db.query('select about is null as n from undo.members order by team_id')).rows;
+  const expected = await nulls();
+  const found = await replay(
+    'update undo.members set seat = 9 where team_id = 2',
+    'delete from undo.members where team_id = 9007199254740993',
+  );
+  assert.ok(found);
+  await undo(found.undo);
+  assert.equal(await dump(), before);
+  assert.deepEqual(await nulls(), expected);
+});
+
+test('says that it cannot put back what was written through a view', async () => {
+  await db.query('create view undo.names as select id, name from undo.teams');
+  const found = await replay("update undo.names set name = 'A' where id = 2");
+  assert.deepEqual([found?.missed, found?.rows], [['undo.names'], []]);
+});
+
+test('names a table that lost rows it cannot bring back', async () => {
+  await db.query(`
+    create table undo.visits (team_id bigint references undo.teams on delete cascade);
+    insert into undo.visits values (2)`);
+  assert.deepEqual((await replay('delete from undo.teams where id = 2'))?.missed, ['undo.visits']);
+  assert.deepEqual((await replay("insert into undo.teams values (4, 'D')"))?.missed, []);
+});
+
 test('undoes nothing twice', async () => {
   const found = await replay("insert into undo.teams values (3, 'New')");
   assert.ok(found);
@@ -181,6 +220,10 @@ test('finds the target of a statement', () => {
     ['select id from jobs for update skip locked', [], false],
     ['select id from jobs for no key update', [], false],
     ['truncate table a', ['a'], false],
+    ['truncate a, only c.b', ['a', 'c.b'], false],
+    ['truncate a cascade', ['a'], true],
+    ['select a.close_month($1)', [], true],
+    ['select a.lower($1)', [], true],
     ['select close_month($1)', [], true],
     ['call close_month()', [], true],
     ["select 'insert into a'", [], false],

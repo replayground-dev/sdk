@@ -36,6 +36,9 @@ export function canChange(key: string, run: Transact, isWork: boolean): void {
 interface Table {
   readonly name: string;
   readonly keys: readonly string[];
+  readonly columns: readonly string[];
+  /** Columns of type `json` and `jsonb`, whose own `null` is not the `null` of the database. */
+  readonly jsons: readonly string[];
   readonly bytes: number;
   readonly hasTriggers: boolean;
   /** Tables whose rows the database changes by itself when a row here goes away. */
@@ -83,6 +86,11 @@ select n.nspname as "schema", c.relname as "table", pg_table_size(c.oid)::text a
   coalesce((select json_agg(a.attname order by array_position(i.indkey::int2[], a.attnum))::text
     from pg_index i join pg_attribute a on a.attrelid = c.oid and a.attnum = any(i.indkey)
     where i.indrelid = c.oid and i.indisprimary), '[]') as "keys",
+  (select json_agg(a.attname order by a.attnum)::text from pg_attribute a
+    where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as "columns",
+  coalesce((select json_agg(a.attname)::text from pg_attribute a
+    where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+      and a.atttypid in ('json'::regtype, 'jsonb'::regtype)), '[]') as "jsons",
   exists (select 1 from pg_trigger t where t.tgrelid = c.oid and not t.tgisinternal) as "triggers",
   coalesce((select json_agg(json_build_array(fn.nspname, f.relname))::text
     from pg_constraint k join pg_class f on f.oid = k.conrelid join pg_namespace fn on fn.oid = f.relnamespace
@@ -95,6 +103,15 @@ from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind = 'r' and c.relpersistence <> 't' and n.nspname <> 'information_schema'
   and n.nspname not like 'pg\\_%' and has_table_privilege(c.oid, 'select')
 order by pg_table_size(c.oid)`;
+/** What the database removes or changes by itself when a row of this table goes away. */
+const LINKS = `
+select n.nspname as "schema", c.relname as "table", (select json_agg(json_build_array(a.attname, b.attname))::text
+    from unnest(k.conkey, k.confkey) as u(own, other)
+    join pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.own
+    join pg_attribute b on b.attrelid = k.confrelid and b.attnum = u.other) as "pairs"
+from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace
+where k.contype = 'f' and k.confrelid = $1::text::regclass and k.confdeltype in ('c', 'n', 'd')
+  and c.relkind = 'r'`;
 const DATABASE = `select current_database() || ' ' || (select oid from pg_database where datname = current_database()) as "name"`;
 
 const nameOf = ([schema, table]: readonly [string, string]): string => `${schema}.${table}`;
@@ -115,8 +132,10 @@ async function readTables(query: Query): Promise<ReadonlyMap<string, Table>> {
         name,
         {
           bytes: Number(row['bytes']),
+          columns: JSON.parse(String(row['columns'] ?? '[]')) as string[],
           follows: list(row['follows']).map(nameOf),
           hasTriggers: row['triggers'] === true,
+          jsons: JSON.parse(String(row['jsons'])) as string[],
           keys: JSON.parse(String(row['keys'])) as string[],
           name,
           parents: list(row['parents']).map(nameOf),
@@ -125,10 +144,21 @@ async function readTables(query: Query): Promise<ReadonlyMap<string, Table>> {
     }),
   );
 }
-async function readRowsOf(query: Query, { keys, name }: Table): Promise<Rows> {
+/** A whole row as JSON. Columns that hold JSON are kept as text, so their own `null` survives. */
+const wholeRow = ({ columns, jsons }: Table): string =>
+  jsons.length === 0
+    ? 'row_to_json(t)::text'
+    : `(select row_to_json(y)::text from (select ${columns
+        .map(quoteName)
+        .map((column, index) =>
+          jsons.includes(columns[index] ?? '') ? `t.${column}::text as ${column}` : `t.${column}`,
+        )
+        .join(', ')}) y)`;
+async function readRowsOf(query: Query, table: Table): Promise<Rows> {
+  const { keys, name } = table;
   const key = keys.map((column) => `t.${quoteName(column)}`).join(', ');
   const rows = await query(
-    `select json_build_array(${key})::text as k, row_to_json(t)::text as r from only ${quoted(name)} t`,
+    `select json_build_array(${key})::text as k, ${wholeRow(table)} as r from only ${quoted(name)} t`,
     [],
   );
   return new Map(rows.map(({ k, r }) => [String(k), String(r)]));
@@ -206,30 +236,44 @@ export function targetsOf(sql: string): {
       at = index + 1;
     else if (word === 'truncate') at = next === 'table' ? index + 2 : index + 1;
     else return;
-    if (all[at]?.word === 'only') at += 1;
-    const first = all[at];
-    if (first === undefined || !/^["a-z_]/iu.test(first.text)) return;
-    const second = all[at + 1]?.text === '.' ? all[at + 2] : undefined;
-    tables.push(
-      second === undefined ? plain(first.text) : `${plain(first.text)}.${plain(second.text)}`,
-    );
+    for (;;) {
+      if (all[at]?.word === 'only') at += 1;
+      const first = all[at];
+      if (first === undefined || !/^["a-z_]/iu.test(first.text)) return;
+      const second = all[at + 1]?.text === '.' ? all[at + 2] : undefined;
+      tables.push(
+        second === undefined ? plain(first.text) : `${plain(first.text)}.${plain(second.text)}`,
+      );
+      // Only `truncate a, b` names more than one.
+      at += second === undefined ? 1 : 3;
+      if (word !== 'truncate' || all[at]?.text !== ',') return;
+      at += 1;
+    }
   });
   return {
     mayDoMore:
       /^(?:call|do|create|alter|drop|copy|execute)$/u.test(all[0]?.word ?? '') ||
+      // It also empties every table that points at this one.
+      (all[0]?.word === 'truncate' && all.some(({ word }) => word === 'cascade')) ||
       all.some(
         ({ text, word }, index) =>
           all[index + 1]?.text === '(' &&
           /^["a-z_]/iu.test(text) &&
-          !isHarmlessCall(word) &&
-          // The columns of `insert into invites (…)`.
-          !['into', '.', 'as'].includes(all[index - 1]?.word ?? '') &&
+          // `other.lower(…)` is not the `lower` that is known to be harmless.
+          (!isHarmlessCall(word) || all[index - 1]?.text === '.') &&
+          // The columns of `insert into invites (…)` and `insert into billing.invites (…)`.
+          !['into', 'as'].includes(all[index - 1]?.word ?? '') &&
+          !(all[index - 1]?.text === '.' && all[index - 3]?.word === 'into') &&
           !/^(?:gen_random_uuid|nextval|currval|conflict|key|uuid_generate_v\d\w*)$/u.test(word),
       ),
     tables,
   };
 }
 
+const tablesNamed = (name: string, tables: ReadonlyMap<string, Table>): readonly Table[] =>
+  [...tables.values()].filter(
+    (table) => table.name === name || table.name.slice(table.name.indexOf('.') + 1) === name,
+  );
 function touched(
   texts: readonly string[],
   tables: ReadonlyMap<string, Table>,
@@ -249,10 +293,7 @@ function touched(
   for (const text of texts) {
     const { mayDoMore, tables: names } = targetsOf(text);
     isAll ||= mayDoMore;
-    for (const name of names)
-      for (const table of tables.values())
-        if (table.name === name || table.name.slice(table.name.indexOf('.') + 1) === name)
-          add(table);
+    for (const name of names) for (const table of tablesNamed(name, tables)) add(table);
   }
   return isAll ? new Set(tables.keys()) : found;
 }
@@ -267,12 +308,21 @@ export async function finishTracking(tracker: Tracker): Promise<Changes | undefi
   if (before === undefined || run === undefined) return undefined;
   const texts = tracker.notes.map((note) => String(note.pack(note.source, note.result)[0]));
   const names = touched(texts, before.tables);
-  if (names.size === 0 && !tracker.isElsewhere) return undefined;
   const named = new Set(texts.flatMap((text) => targetsOf(text).tables));
+  // A view, or a table in parts. The rows it wrote have other names, so they are not looked for.
+  const unknown = tracker.notes.flatMap((note, index) =>
+    note.failed
+      ? []
+      : targetsOf(texts[index] ?? '').tables.filter(
+          (name) => tablesNamed(name, before.tables).length === 0,
+        ),
+  );
+  if (names.size === 0 && unknown.length === 0 && !tracker.isElsewhere) return undefined;
   return outside(() =>
     run.run('isolation level repeatable read read only', async (query) => {
       const changes: Change[] = [];
-      const missed: string[] = tracker.isElsewhere ? ['another database'] : [];
+      const missed = [...new Set(unknown.map(shown))];
+      if (tracker.isElsewhere) missed.push('another database');
       for (const name of names) {
         const table = before.tables.get(name);
         const old = before.rows.get(name);
@@ -296,6 +346,12 @@ export async function finishTracking(tracker: Tracker): Promise<Changes | undefi
         for (const [key, was] of old)
           if (!now.has(key)) changes.push({ before: was, key, table: name });
       }
+      // Rows that went away with a removed one, from a table that was too large to read or that
+      // has no key. Undo cannot bring them back, so it says so.
+      for (const { after, table } of changes)
+        if (after === undefined)
+          for (const name of before.tables.get(table)?.follows ?? [])
+            if (!before.rows.has(name) && !missed.includes(shown(name))) missed.push(shown(name));
       if (changes.length === 0 && missed.length === 0) return undefined;
       const size = changes.reduce(
         (sum, { after = '', before: was = '' }) => sum + after.length + was.length,
@@ -368,13 +424,23 @@ export async function undo({ changes, database }: Undoable): Promise<void> {
         (tables.get(name)?.keys ?? [])
           .map((column) => `${a}.${quoteName(column)} = ${b}.${quoteName(column)}`)
           .join(' and ');
-      const given = (name: string): string =>
-        `json_populate_recordset(null::${quoted(name)}, $1::text::json)`;
+      const given = (name: string): string => {
+        const rows = `json_populate_recordset(null::${quoted(name)}, $1::text::json)`;
+        const { columns: all = [], jsons = [] } = tables.get(name) ?? {};
+        if (jsons.length === 0) return rows;
+        const read = all.map((column) => {
+          const named = quoteName(column);
+          return jsons.includes(column) ? `(g.${named} #>> '{}')::json as ${named}` : `g.${named}`;
+        });
+        return `(select ${read.join(', ')} from ${rows} g)`;
+      };
       const read = async (name: string, rows: readonly Change[], lock: string): Promise<Rows> => {
-        const { keys = [] } = tables.get(name) ?? {};
+        const table = tables.get(name);
+        if (table === undefined) return new Map();
+        const { keys } = table;
         const key = keys.map((column) => `t.${quoteName(column)}`).join(', ');
         const found = await query(
-          `select json_build_array(${key})::text as k, row_to_json(t)::text as r from only ${quoted(name)} t where exists (select 1 from ${given(name)} x where ${isSame(name, 't', 'x')}) ${lock}`,
+          `select json_build_array(${key})::text as k, ${wholeRow(table)} as r from only ${quoted(name)} t where exists (select 1 from ${given(name)} x where ${isSame(name, 't', 'x')}) ${lock}`,
           [`[${rows.map(({ after, before }) => after ?? before).join(',')}]`],
         );
         return new Map(found.map(({ k, r }) => [String(k), String(r)]));
@@ -386,6 +452,31 @@ export async function undo({ changes, database }: Undoable): Promise<void> {
             throw new Error(
               `A row in ${shown(name)} has changed since the replay, so nothing was undone.`,
             );
+      }
+
+      // The database would take these with it, although they came after the replay.
+      for (const [name, rows] of byTable) {
+        const added = rows.flatMap(({ after, before }) =>
+          before === undefined && after !== undefined ? [after] : [],
+        );
+        if (added.length === 0) continue;
+        for (const link of await query(LINKS, [quoted(name)])) {
+          const child = nameOf([String(link['schema']), String(link['table'])]);
+          const { keys = [] } = tables.get(child) ?? {};
+          const pairs = JSON.parse(String(link['pairs'])) as readonly (readonly [string, string])[];
+          const key = keys.map((column) => `t.${quoteName(column)}`).join(', ');
+          const pointing = await query(
+            `select json_build_array(${key})::text as k from only ${quoted(child)} t where exists (select 1 from ${given(name)} x where ${pairs
+              .map(([from, to]) => `t.${quoteName(from)} = x.${quoteName(to)}`)
+              .join(' and ')})`,
+            [`[${added.join(',')}]`],
+          );
+          const own = new Set(byTable.get(child)?.map((change) => change.key));
+          if (pointing.some(({ k }) => keys.length === 0 || !own.has(String(k))))
+            throw new Error(
+              `A row in ${shown(child)} points at a row that the replay added to ${shown(name)}, and it has changed since. Nothing was undone.`,
+            );
+        }
       }
 
       // Rows that others point at are added first and removed last.
