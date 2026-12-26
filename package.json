@@ -1,0 +1,49 @@
+{
+  "name": "replayground-sdk",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b packages/protocol packages/sdk packages/test packages/prisma",
+    "test": "pnpm build && node --test \"packages/*/test/*.test.ts\"",
+    "bench": "pnpm build && node bench/own-work.ts",
+    "test:versions": "pnpm build && node scripts/versions.ts",
+    "lint": "oxlint .",
+    "format": "oxfmt .",
+    "check": "pnpm lint && oxfmt --check . && pnpm test",
+    "bench:app": "pnpm build && node bench/app-check.ts"
+  },
+  "devDependencies": {
+    "@nestjs/bullmq": "^12.1.0",
+    "@nestjs/common": "^12.7.6",
+    "@nestjs/core": "^12.7.6",
+    "@nestjs/platform-express": "^12.7.6",
+    "@replayground/prisma": "workspace:*",
+    "@replayground/protocol": "workspace:*",
+    "@replayground/sdk": "workspace:*",
+    "@replayground/test": "workspace:*",
+    "@types/node": "26.6.12",
+    "bullmq": "6.7.15",
+    "express4": "npm:express@^4.22.3",
+    "express5": "npm:express@^5.3.0",
+    "import-in-the-middle": "^3.7.2",
+    "ioredis": "6.2.0",
+    "mysql2": "3.27.0",
+    "nodemailer": "10.6.7",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.98.0",
+    "pg": "8.23.1",
+    "postgres": "3.4.9",
+    "redis": "6.4.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "undici": "7.30.5",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "packageManager": "pnpm@10.28.1"
+}
