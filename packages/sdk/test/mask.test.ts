@@ -186,6 +186,42 @@ test('hides tokens in the path of an address, and keeps ordinary ids', () => {
     assert.equal(maskUrl(address), shown ?? address);
 });
 
+test('hides secrets in bodies that come without their type', () => {
+  const form = '--x\r\nContent-Disposition: form-data; name="password"\r\n\r\nhunter2\r\n--x--';
+  assert.doesNotMatch(maskBody(form, ''), /hunter2/u);
+  assert.equal(
+    maskBody('grant_type=authorization_code&code=ab12cd34', ''),
+    'grant_type = authorization_code\ncode = [masked]',
+  );
+  assert.equal(maskBody('1 + 1 = 2', ''), '1 + 1 = 2');
+});
+
+test('hides fields of JSON that is cut off or inside other JSON', () => {
+  const user = { ssn: '123-45-6789', pin: 4321, pass: 'hunter2', bio: 'x'.repeat(2000) };
+  const cut = JSON.stringify(user).slice(0, 1000);
+  for (const text of [
+    maskValue(cut),
+    maskJson({ body: cut }),
+    maskJson({ body: JSON.stringify(user) }),
+    maskJson({ body: JSON.stringify({ inner: JSON.stringify(user) }) }),
+  ])
+    assert.doesNotMatch(text, /123-45|4321|hunter2/u);
+  const plain = '{ "seats": 4, "name": "Dana" }';
+  assert.equal(JSON.parse(maskJson({ body: plain })).body, plain);
+});
+
+test('hides a password whose quotes are escaped once more', () => {
+  const inner = JSON.stringify({ password: 'hun"ter2x', email: 'a@b.c' });
+  for (const text of [JSON.stringify({ body: inner }), JSON.stringify(JSON.stringify(inner))]) {
+    assert.doesNotMatch(maskText(`Got ${text}`), /hun|ter2x/u);
+    assert.match(maskText(`Got ${text}`), /a@b\.c/u);
+  }
+});
+
+test('shows a date that is not valid', () => {
+  assert.equal(maskValue(new Date(Number.NaN)), 'Invalid Date');
+});
+
 test('hides the last field of a form that was cut off', () => {
   const head = 'Content-Disposition: form-data; name=';
   const masked = maskBody(
@@ -522,6 +558,10 @@ test('stays fast on hostile input of the largest size', { timeout: 120_000 }, ()
     long('password='),
     `password${long(' ')}`,
     `password="${long('\\')}`,
+    long('password\\":\\"a'),
+    `password\\":\\"${long('\\')}`,
+    `[${long('"pin":1,')}`,
+    long('a=b&'),
     `?${long('a&')}`,
     long('?a'),
     long('1 '),

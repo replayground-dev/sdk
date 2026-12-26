@@ -52,12 +52,14 @@ const SECRET_TEXT: readonly RegExp[] = [
 /** Terminals get colors, which stand between a name and its value. */
 const COLOR = String.raw`(?:\u001b\[[\d;]{0,10}m)*`;
 const QUOTED = String.raw`"(?:[^"\\]|\\[\s\S])*(?:"|$)|'(?:[^'\\]|\\[\s\S])*(?:'|$)`;
-const SEPARATOR = String.raw`["'\x60]?${COLOR}\s{0,100}(?:=>|[=:])\s{0,100}${COLOR}`;
+/** JSON inside JSON has backslashes before its quotes. Such a value ends at the same kind of quote. */
+const ESCAPED = String.raw`(?<slashes>\\{1,8})"[\s\S]*?(?:(?<!\\)\k<slashes>"|$)`;
+const SEPARATOR = String.raw`\\{0,8}["'\x60]?${COLOR}\s{0,100}(?:=>|[=:])\s{0,100}${COLOR}`;
 const escaped = (name: string): string => name.replace(/[\\^$.*+?()[\]{}|/-]/gu, '\\$&');
 /** `password=hunter2`, `"apiKey": "abc"` and `token: abc` inside a log line or message. */
 const namedSecret = (names: readonly string[]): RegExp =>
   new RegExp(
-    String.raw`(?<![\w-])([\w-]*(?:(?:password|passwd|pwd|passphrase|secret|token|jwt|api[-_]?key|private[-_]?key|access[-_]?key|authorization|cookie|credentials?|session[-_]?id|otp|cvc|cvv|(?:${CODE_NAMES.replaceAll('_?', '[-_]?')})[-_]?codes?)(?:[-_]?hash)?|(?:pass|sid)(?==)${names.map((name) => `|${escaped(name)}`).join('')})${SEPARATOR})(?!\$\d+\b)(${QUOTED}|[^\s,;&"'()[\]{}\u001b]+)`,
+    String.raw`(?<![\w-])([\w-]*(?:(?:password|passwd|pwd|passphrase|secret|token|jwt|api[-_]?key|private[-_]?key|access[-_]?key|authorization|cookie|credentials?|session[-_]?id|otp|cvc|cvv|(?:${CODE_NAMES.replaceAll('_?', '[-_]?')})[-_]?codes?)(?:[-_]?hash)?|(?:pass|sid)(?==)${names.map((name) => `|${escaped(name)}`).join('')})${SEPARATOR})(?!\$\d+\b)(${ESCAPED}|${QUOTED}|[^\s,;&"'()[\]{}\u001b]+)`,
     'giu',
   );
 let named = namedSecret([]);
@@ -234,9 +236,18 @@ export function maskText(text: string): string {
   return masked;
 }
 
+/** For JSON that was cut off, which still has whole `"name": value` pairs in it. */
+const maskPairs = (text: string): string =>
+  text.replace(
+    /"([^"]{1,80})"\s{0,20}:\s{0,20}(?:"((?:[^"\\]|\\[\s\S])*)"?|(-?\d[\d.eE+-]{0,40}))/gu,
+    (match, key: string, quoted: string | undefined, number: string | undefined) =>
+      isSecretField(key, quoted ?? number) ? `"${key}":"${HIDDEN}"` : match,
+  );
+
 export function maskValue(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date)
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
   if (value instanceof Uint8Array) return `${value.byteLength} bytes`;
   if (typeof value === 'object') return maskJson(value).slice(0, 2000);
   const text = String(value);
@@ -246,7 +257,7 @@ export function maskValue(value: unknown): string {
     try {
       return maskJson(JSON.parse(text)).slice(0, 2000);
     } catch {
-      // Not JSON after all.
+      return maskPairs(maskText(text)).slice(0, 2000);
     }
   }
   return maskText(text).slice(0, 2000);
@@ -267,7 +278,18 @@ function maskField(this: unknown, key: string, value: unknown): unknown {
   if (typeof value !== 'string') return value;
   if (isNamedPath(key, value))
     return SECRET_TEXT.some((pattern) => value.search(pattern) !== -1) ? HIDDEN : value;
-  return isRandom(value) ? HIDDEN : maskText(value);
+  return isRandom(value) ? HIDDEN : maskInner(value);
+}
+/** Text in a field is often JSON itself, such as the body of a webhook. */
+function maskInner(text: string): string {
+  if (!/^\s{0,20}[[{]/u.test(text)) return maskText(text);
+  try {
+    const value: unknown = JSON.parse(text);
+    const masked = JSON.stringify(value, maskField);
+    return masked === JSON.stringify(value) ? maskText(text) : masked;
+  } catch {
+    return maskPairs(maskText(text));
+  }
 }
 /** The same value with every secret replaced. It has to be plain JSON. */
 export const maskFields = (value: unknown): unknown =>
@@ -293,6 +315,8 @@ function maskPart(part: string): string {
   return `${head}${isSecretField(name, value.trim()) ? HIDDEN : maskValue(value)}`;
 }
 
+const FORM = /^[\w.%+[\]-]{1,100}=[^\s&=]*(?:&[\w.%+[\]-]{1,100}=[^\s&=]*)*$/u;
+const PARTS = /^--[^\r\n]{1,200}\r\ncontent-disposition: form-data/iu;
 export function maskBody(body: string, contentType: string): string {
   if (body === '') return '';
   if (/json/iu.test(contentType) || /^\s*[[{]/u.test(body)) {
@@ -302,23 +326,21 @@ export function maskBody(body: string, contentType: string): string {
       // Cut off or not JSON. Masked as text below.
     }
   }
-  if (/x-www-form-urlencoded/iu.test(contentType)) {
+  // Outgoing calls come without their content type, so these two are also known by their look.
+  if (
+    /x-www-form-urlencoded/iu.test(contentType) ||
+    (contentType === '' && /=[^&]/u.test(body) && FORM.test(body))
+  ) {
     return [...new URLSearchParams(body)]
       .map(([key, value]) => `${key} = ${isSecretField(key, value) ? HIDDEN : maskValue(value)}`)
       .join('\n')
       .slice(0, MAX_TEXT);
   }
-  if (/multipart\/form-data/iu.test(contentType)) {
+  if (/multipart\/form-data/iu.test(contentType) || PARTS.test(body)) {
     return body.split('\r\n--').map(maskPart).join('\r\n--').slice(0, MAX_TEXT);
   }
   // A cut-off JSON body still has "password":"..." pairs in it.
-  return maskText(body)
-    .replace(
-      /"([^"]{1,80})"\s{0,20}:\s{0,20}"((?:[^"\\]|\\[\s\S])*)"?/gu,
-      (match, key: string, value: string) =>
-        isSecretField(key, value) ? `"${key}":"${HIDDEN}"` : match,
-    )
-    .slice(0, MAX_TEXT);
+  return maskPairs(maskText(body)).slice(0, MAX_TEXT);
 }
 
 export function maskHeaders(headers: Readonly<Record<string, unknown>>): Record<string, string> {
