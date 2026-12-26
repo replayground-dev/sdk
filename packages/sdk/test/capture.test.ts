@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type { HiddenError, ReadQuery, SavedRows, StepEvent } from '@replayground/protocol';
 import postgres from 'postgres';
-import { FakeServer, startApp, until, type App } from './helpers.ts';
+import { FakeServer, startApp, until, untilAsync, type App } from './helpers.ts';
 
 const server = new FakeServer();
 let app: App;
@@ -66,6 +66,10 @@ for (const path of [
   '/bulk',
   '/spreads',
   '/hides',
+  '/mails',
+  '/moved',
+  '/half',
+  '/form',
   '/crash',
 ]) {
   test(`${path} gives the app the same result with and without the SDK`, async () => {
@@ -288,6 +292,134 @@ test('a held replay reaches no outside service and sends no email', async () => 
     ),
     [],
   );
+});
+
+const outcomesOf = async (start: string): Promise<string[]> =>
+  ((await (await call('/outcomes')).json()) as string[]).filter((line) => line.startsWith(start));
+async function runJob(name: string): Promise<StepEvent> {
+  const known = new Set(server.all('job').map(({ id }) => id));
+  await call('/queue', { body: name, method: 'POST' });
+  const title = name === 'outside' ? 'Outside' : 'Slow mail';
+  return until(
+    () => server.all('job').find((step) => !known.has(step.id) && step.title === title),
+    `the job ${name}`,
+  );
+}
+
+test('a held replay stays held while recording is paused', async () => {
+  const first = await runJob('slow-mail');
+  assert.ok(first.job);
+  assert.equal((await outcomesOf('mail <held')).length, 0);
+  const pause = (recording: boolean): void => server.send({ ...server.settings, recording });
+  try {
+    // Paused before it starts.
+    pause(false);
+    server.send({
+      command: { commandId: 'p1', hold: [], job: first.job, kind: 'job' },
+      type: 'replay',
+    });
+    await untilAsync(async () => (await outcomesOf('mail')).length === 2, 'the paused replay');
+    assert.equal((await outcomesOf('mail <held')).length, 1);
+    pause(true);
+    // Paused in the middle, before the email.
+    server.send({
+      command: { commandId: 'p2', hold: [], job: first.job, kind: 'job' },
+      type: 'replay',
+    });
+    await until(
+      () => [...server.steps.values()].find((step) => step.kind === 'job' && step.attempt === 3),
+      'the replay to start',
+    );
+    pause(false);
+    await untilAsync(async () => (await outcomesOf('mail')).length === 3, 'the second replay');
+    assert.equal((await outcomesOf('mail <held')).length, 2);
+  } finally {
+    pause(true);
+    // The switch takes a moment to reach the app.
+    const before = server.all('request').length;
+    await untilAsync(async () => {
+      await call('/outcomes');
+      return server.all('request').length > before;
+    }, 'recording to go on');
+  }
+});
+
+test('the queue does not run a failed held replay again by itself', async () => {
+  const first = await runJob('outside');
+  assert.equal(first.status, 'ok');
+  assert.ok(first.job);
+  const before = await outcomesOf('outside GET /stubborn');
+  server.send({
+    command: { commandId: 's1', hold: [], job: first.job, kind: 'job' },
+    type: 'replay',
+  });
+  const again = await until(
+    () => server.all('job').find(({ attempt, job }) => job?.id === first.job?.id && attempt === 2),
+    'the held replay',
+  );
+  assert.equal(again.status, 'failed');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(await outcomesOf('outside GET /stubborn'), before);
+  assert.equal(server.all('job').filter(({ job }) => job?.id === first.job?.id).length, 2);
+});
+
+test('a held replay follows a recorded redirect', async () => {
+  await call('/moved');
+  const { request, steps } = await run('/moved');
+  const hold = steps
+    .filter(({ kind }) => kind === 'fetch')
+    .map(({ headers, method, response, statusCode, url }) => ({
+      body: response ?? '',
+      headers: headers ?? {},
+      method: method ?? 'GET',
+      statusCode: statusCode ?? 0,
+      url: url ?? '',
+    }));
+  assert.deepEqual(
+    hold.map(({ statusCode }) => statusCode),
+    [302, 200],
+  );
+  server.send({
+    command: { commandId: 'm1', hold, kind: 'request', sealed: request.sealed ?? '' },
+    type: 'replay',
+  });
+  const again = await until(
+    () => server.all('request').find(({ replayId }) => replayId === 'm1'),
+    'the held replay',
+  );
+  assert.equal(again.statusCode, 200);
+  const inside = [...server.steps.values()].filter(
+    ({ contextId, kind }) => contextId === again.contextId && kind === 'fetch',
+  );
+  assert.deepEqual(
+    inside.map(({ statusCode }) => statusCode),
+    [200],
+  );
+});
+
+test('shows what was sent at that moment, and an answer that broke off', async () => {
+  await call('/mails');
+  const { steps } = await run('/mails');
+  assert.deepEqual(
+    steps.filter(({ kind }) => kind === 'email').map(({ email }) => email?.to),
+    ['first@test.dev', 'second@test.dev'],
+  );
+  assert.match(steps.find(({ title }) => title === 'Price')?.payload ?? '', /"total": 1/u);
+  await call('/half');
+  const half = (await run('/half')).steps.find(({ kind }) => kind === 'fetch');
+  assert.equal(half?.status, 'failed');
+});
+
+test('keeps a request whose query names a file, and leaves out files', async () => {
+  await post('/invite?filename=photo.png', { to: 'file@test.dev' });
+  await call('/logo.png');
+  await call('/mail?after=1');
+  await run('/mail');
+  await until(
+    () => server.all('request').some(({ url }) => url?.includes('photo.png')),
+    'the request that names a file',
+  );
+  assert.ok(!server.all('request').some(({ url }) => url?.includes('/logo.png')));
 });
 
 test('a held replay queues no job, and stops clients that it cannot answer', async () => {

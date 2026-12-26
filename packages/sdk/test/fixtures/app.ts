@@ -31,6 +31,12 @@ const other = createServer((request, response) => {
   request.on('data', (chunk) => (body += chunk));
   request.on('end', () => {
     outcomes.push(`outside ${request.method} ${request.url} ${body}`);
+    if (request.url === '/redirects') return response.writeHead(302, { location: '/landed' }).end();
+    if (request.url === '/breaks') {
+      response.writeHead(200, { 'content-length': '100' });
+      response.write('half');
+      return void setTimeout(() => response.destroy(), 20);
+    }
     response.writeHead(request.url === '/fail' ? 503 : 200, { 'content-type': 'application/json' });
     response.end('{"charged":true,"api_key":"plain-secret-1"}');
   });
@@ -46,6 +52,13 @@ await new Promise((resolve) => taken.close(resolve));
 const worker = new Worker(
   'jobs',
   async (job) => {
+    if (job.name === 'outside') return (await fetch(`${outside()}/stubborn`)).status;
+    if (job.name === 'slow-mail') {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const { messageId } = await mail.sendMail({ subject: 'Slow', to: 'slow@test.dev' });
+      outcomes.push(`mail ${messageId}`);
+      return 'done';
+    }
     if (job.name === 'send-invite') {
       if (broken) throw new Error('No template named invite');
       const charge = await fetch(`${outside()}/charge`, {
@@ -178,6 +191,32 @@ const routes: Record<string, (body: string) => unknown> = {
       await attempt(() => brokenMail.sendMail({ to: 'a@test.dev', subject: 'x' })),
     ];
   },
+  '/mails': async () => {
+    const message = { subject: 'One', to: 'first@test.dev' };
+    await mail.sendMail(message);
+    message.to = 'second@test.dev';
+    await mail.sendMail(message);
+    const order = { total: 1 };
+    step('Price', order, () => (order.total = 5));
+    return 'sent';
+  },
+  '/moved': async () => {
+    const response = await fetch(`${outside()}/redirects`);
+    return [response.status, await response.json()];
+  },
+  '/half': () =>
+    new Promise((resolve) =>
+      http.get(`${outside()}/breaks`, (response) =>
+        response.resume().on('error', (error) => resolve(message(error))),
+      ),
+    ),
+  '/form': async () => {
+    const form = new FormData();
+    form.set('password', 'plain-secret-9');
+    form.set('note', 'readable');
+    return (await fetch(`${outside()}/upload`, { body: form, method: 'POST' })).status;
+  },
+  '/queue': async (body) => (await queue.add(body, {}, { attempts: 3 })).name,
   '/step': async () => [
     step('Add up', { a: 1 }, () => 2),
     await step('Later', async () => sql`select 5 as five`),
