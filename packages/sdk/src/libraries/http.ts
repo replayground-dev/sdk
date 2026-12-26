@@ -23,8 +23,10 @@ import {
 import { reportChanges } from '../changes.js';
 import { isTracking, takeTracker } from '../undo.js';
 
-const IGNORED =
-  /^\/(?:_next|__next|@vite|@id|favicon|\.well-known)|\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|txt|webmanifest)(?:\?|$)/u;
+const IGNORED = /^\/(?:_next|__next|@vite|@id|favicon|\.well-known)/u;
+/** Only the path counts. A query may name a file, such as `/upload?name=photo.png`. */
+const ASSET =
+  /^[^?]*\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|txt|webmanifest)(?:\?|$)/u;
 const MAX_BODY = 256 * 1024;
 
 /** Keeps references to chunks that are passing by. Nothing is copied or read here. */
@@ -88,23 +90,26 @@ export const ignoreServer = (server: object): void => void ours.add(server);
 export function watchRequests(): void {
   let seen = false;
   subscribe('http.server.request.start', (message) => {
-    if (!isRecording()) return;
+    if (!isRecording() && !isHolding()) return;
     const { request, response, server } = message as {
       readonly request: IncomingMessage;
       readonly response: ServerResponse;
       readonly server: object;
     };
     if (ours.has(server)) return enter(undefined);
+    // Reading the headers makes Node parse them, so it waits unless a replay is due.
+    const held = isHolding() ? takeHold(String(request.headers[REPLAY_HEADER])) : undefined;
+    if (!isRecording() && held === undefined) return;
     if (!seen) {
       seen = true;
       tell({ name: 'http', type: 'library' });
     }
     const { method = 'GET', url = '/' } = request;
-    if (IGNORED.test(url)) {
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    if (IGNORED.test(url) || (!hasBody && ASSET.test(url))) {
       enter(undefined);
       return;
     }
-    const hasBody = method !== 'GET' && method !== 'HEAD';
     const body = hasBody ? new Chunks() : undefined;
     const note = begin<Incoming, number>(
       'request',
@@ -121,8 +126,7 @@ export function watchRequests(): void {
         return within(note as Note, () => push.call(this, chunk, encoding));
       };
     }
-    // Reading the headers makes Node parse them, so it waits unless a replay is due.
-    if (isHolding()) note.hold = takeHold(String(request.headers[REPLAY_HEADER]));
+    note.hold = held;
     if (isTracking()) {
       const tracker = takeTracker(String(request.headers[REPLAY_HEADER]));
       note.tracker = tracker;
@@ -230,6 +234,14 @@ function takeAnswer({ responses }: Hold, method: string, url: URL): HeldResponse
   const index = responses.findIndex((answer) => isSame(answer, method, url));
   return index === -1 ? undefined : responses.splice(index, 1)[0];
 }
+/** Where a recorded answer sends the browser or `fetch` next. */
+function redirectOf({ headers, statusCode }: HeldResponse, from: URL): URL | undefined {
+  if (![301, 302, 303, 307, 308].includes(statusCode)) return undefined;
+  const location = Object.entries(headers).find(([name]) => name.toLowerCase() === 'location')?.[1];
+  return location !== undefined && URL.canParse(location, from)
+    ? new URL(location, from)
+    : undefined;
+}
 const noAnswer = (url: URL): TypeError =>
   new TypeError(
     `Replayground held a call to ${url.host}${url.pathname}, but has no recorded answer for it.`,
@@ -260,7 +272,7 @@ export function holdFetch(): void {
       const held = current()?.hold;
       if (held === undefined) return original.call(this, input, init);
       const request = new Request(input, init);
-      const url = new URL(request.url);
+      let url = new URL(request.url);
       const sent = new Chunks();
       sent.add(new Uint8Array(await request.clone().arrayBuffer()));
       const received = new Chunks();
@@ -270,7 +282,17 @@ export function holdFetch(): void {
         packOutgoing,
       );
       note.held = true;
-      const answer = takeAnswer(held, request.method, url);
+      let answer = takeAnswer(held, request.method, url);
+      // Every stop of a redirect was recorded on its own. The app only sees the last one.
+      for (let hops = 0; request.redirect === 'follow' && hops < 20; hops += 1) {
+        const next = answer === undefined ? undefined : redirectOf(answer, url);
+        if (answer === undefined || next === undefined) break;
+        const isRead =
+          answer.statusCode === 303 || (answer.statusCode < 303 && request.method === 'POST');
+        const method = isRead && request.method !== 'HEAD' ? 'GET' : request.method;
+        url = next;
+        answer = takeAnswer(held, method, url);
+      }
       if (answer === undefined) {
         const error = noAnswer(url);
         fail(note, error);
@@ -421,7 +443,9 @@ export function watchHttpClient(): void {
     note.source.headers = response.rawHeaders;
     const code = response.statusCode ?? 0;
     const finish = (): void => {
-      if (code >= 400) fail(note, `It answered ${code}`, code);
+      // The service left before its answer was complete.
+      if (response.errored) fail(note, response.errored, code);
+      else if (code >= 400) fail(note, `It answered ${code}`, code);
       else succeed(note, code);
     };
     // Node hands every part of the answer to this method, whoever reads it later.
