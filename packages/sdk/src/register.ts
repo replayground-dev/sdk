@@ -16,14 +16,22 @@ import { keepContext } from './libraries/pools.js';
 import { INSIDE_POSTGRES, watchPostgres, watchPostgresClients } from './libraries/postgres.js';
 import { watchIoredis, watchNodeRedis } from './libraries/redis.js';
 import { watchModules } from './loader.js';
-import { handleRows, handleUndo, isProduction, tell } from './notes.js';
+import { handleRows, handleUndo, isProduction, tell, turnOff } from './notes.js';
 import { NotReadyError, track, undo } from './undo.js';
 import { readRows } from './rows.js';
 
+/** Before these, an app that also uses a loader such as tsx would stop, because of a bug in Node. */
+function isSupported(version: string): boolean {
+  const [major = 0, minor = 0] = version.split('.').map(Number);
+  return major > 25 || (major === 25 && minor >= 3) || (major === 24 && minor >= 12);
+}
+
 async function loadConfig(): Promise<void> {
-  const root = process.env['REPLAYGROUND_ROOT'] ?? process.cwd();
-  const file = ['ts', 'mts', 'js', 'mjs']
-    .map((type) => join(root, `replayground.config.${type}`))
+  // In a workspace, the file next to the app wins over the one at the root.
+  const file = [process.cwd(), process.env['REPLAYGROUND_ROOT'] ?? '.']
+    .flatMap((folder) =>
+      ['ts', 'mts', 'js', 'mjs'].map((type) => join(folder, `replayground.config.${type}`)),
+    )
     .find(existsSync);
   if (file === undefined) return;
   try {
@@ -34,8 +42,14 @@ async function loadConfig(): Promise<void> {
     tell({ mask: config.mask ?? [], name: config.name, type: 'config' });
     for (const addon of config.addons ?? []) useAddon(addon);
   } catch (error) {
+    // The file may name fields to mask. Without them, nothing may leave the app.
+    turnOff();
+    const { code, message } = error as { readonly code?: unknown; readonly message?: unknown };
+    const isMissing = code === 'ERR_MODULE_NOT_FOUND' && String(message).includes('@replayground/');
     console.warn(
-      `Replayground could not read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+      `Replayground is off, because it could not read ${file}: ${String(message ?? error)}${
+        isMissing ? '\nInstall it in your project: npm install --save-dev @replayground/sdk' : ''
+      }`,
     );
   }
 }
@@ -46,6 +60,11 @@ if (process.env['REPLAYGROUND'] !== '1') {
   // `replayground` sets this. A preload that stays behind in a script or an image does nothing.
 } else if (isProduction()) {
   console.warn('Replayground is for development only. It is off because NODE_ENV is "production".');
+} else if (!isSupported(process.versions.node)) {
+  if (isMainThread)
+    console.warn(
+      `Replayground is off, because it needs Node 24.12 or newer and this is ${process.versions.node}. Your app runs as usual.`,
+    );
 } else if ((isMainThread || isSavedTest) && connection() === undefined) {
   setConnection(customSteps);
   watchModules(

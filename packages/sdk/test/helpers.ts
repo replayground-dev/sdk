@@ -47,6 +47,15 @@ export async function until<T>(
   }
 }
 
+/** The same for something that has to be asked. */
+export async function untilAsync(read: () => Promise<boolean>, what: string): Promise<void> {
+  const deadline = Date.now() + 8000;
+  while (!(await read())) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 /** Stands in for the local server and keeps everything an app sends, exactly as it was sent. */
 export class FakeServer {
   readonly steps = new Map<string, StepEvent>();
@@ -158,6 +167,7 @@ export async function startApp(
     readonly server?: number;
     readonly args?: readonly string[];
     readonly env?: NodeJS.ProcessEnv;
+    readonly cwd?: string;
   } = {},
 ): Promise<App> {
   const child = spawn(
@@ -168,6 +178,7 @@ export async function startApp(
       fixture(file),
     ],
     {
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       env: {
         ...process.env,
         REPLAYGROUND: '1',

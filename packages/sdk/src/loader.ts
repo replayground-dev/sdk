@@ -1,6 +1,6 @@
 // Finds the library files that matter as Node loads them, so capture works however the app
 // imports them and needs no change to its code.
-import Module, { registerHooks } from 'node:module';
+import Module from 'node:module';
 
 export interface Target {
   readonly library: string;
@@ -51,7 +51,8 @@ export function watchModules(targets: readonly Target[], onLibrary: (name: strin
     `\n;globalThis[Symbol.for('replayground.loaded')](${targets.indexOf(target)}, ${library});\n`;
 
   // ES modules: one line is added to the end of the file.
-  registerHooks({
+  // Not imported by name, because the import alone would stop an app on a Node without it.
+  Module.registerHooks({
     load(url, context, nextLoad) {
       const result = nextLoad(url, context);
       const target = result.format === 'module' ? find(url) : undefined;
