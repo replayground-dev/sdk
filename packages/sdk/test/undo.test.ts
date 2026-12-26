@@ -4,8 +4,15 @@ import pg from 'pg';
 import type { Note } from '../dist/notes.js';
 import { canChange, finishTracking, takeTracker, targetsOf, track, undo } from '../dist/undo.js';
 
-const connectionString =
-  process.env['TEST_DATABASE_URL'] ?? 'postgres://test:test@127.0.0.1:55433/test';
+const shared = process.env['TEST_DATABASE_URL'] ?? 'postgres://test:test@127.0.0.1:55433/test';
+// A trigger makes undo compare every table, and other test files write to the shared database.
+const name = `undo_${process.pid}`;
+const server = new pg.Client({ connectionString: shared });
+await server.connect();
+await server.query(`create database ${name}`);
+const own = new URL(shared);
+own.pathname = name;
+const connectionString = own.href;
 const db = new pg.Client({ connectionString });
 await db.connect();
 let failures = 0;
@@ -51,8 +58,9 @@ beforeEach(async () => {
   `);
 });
 after(async () => {
-  await db.query('drop schema if exists undo cascade');
   await db.end();
+  await server.query(`drop database ${name}`);
+  await server.end();
 });
 
 const dump = async (): Promise<string> => {
