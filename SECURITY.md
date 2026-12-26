@@ -13,7 +13,7 @@ Report a problem in private, through "Report a vulnerability" on the Security ta
 
 ## What it does not protect
 
-- **Masking is a safety net, not a promise.** It works by field names and by known shapes of secrets. A secret with an ordinary name and an ordinary shape is shown, such as a password of several words in a log line, or a sign-in code in the text of an email. Add names to `mask` in `replayground.config`. Names, email addresses and other personal data are shown on purpose, because they explain failures.
+- **Masking is a safety net, not a promise.** It works by field names and by known shapes of secrets. A secret with an ordinary name and an ordinary shape is shown, such as a password of several words in a log line, or a sign-in code in the text of an email. Add names to `mask` in `replayground.config`. When that file cannot be read, the SDK stays off, so nothing leaves without your names. Names, email addresses and other personal data are shown on purpose, because they explain failures.
 - **Programs that run as you.** They can read your key files, as they can read the rest of your files.
 - **Add-ons** run inside your app, like any other package.
 - **Replaying a job runs your code again**, with everything that it changes. The README lists what a held replay keeps back.

@@ -22,7 +22,7 @@ The SDK starts only when `REPLAYGROUND` is `1` and `NODE_ENV` is not `production
 | Part                                           | What you see                                                                |
 | ---------------------------------------------- | --------------------------------------------------------------------------- |
 | Requests to your app                           | Method, address, headers, body, status, time                                |
-| Calls to other services (`fetch`, `node:http`) | The same, and the answer                                                    |
+| Calls to other services (`fetch`, `node:http`) | Method, address, answer                                                     |
 | Postgres and MySQL queries                     | SQL, values, number of rows, errors                                         |
 | Redis commands                                 | Command, values, answer, errors. The commands of BullMQ itself are left out |
 | BullMQ jobs                                    | Name, data, attempts, errors, the request that queued them                  |
@@ -74,7 +74,7 @@ The capture tests passed with these versions, on Node 24:
 
 `bullmq` 5.0 and 5.1 failed: BullMQ picks up a job that is replayed there only after a wait. `mysql2` 3.0 failed: the test app hangs there without the SDK too. `ioredis` in cluster mode has a hook but no test.
 
-Versions between the two should work, but were not run. An unknown version leaves your app as it is, only without capture. `pnpm test:versions` repeats this. Node 22.15 or newer is needed.
+Versions between the two should work, but were not run. An unknown version leaves your app as it is, only without capture. `pnpm test:versions` repeats this. Node 24.12 or newer is needed.
 
 It works with plain Node, `tsx` and Next.js with Turbopack. Next.js with webpack has not been tested.
 

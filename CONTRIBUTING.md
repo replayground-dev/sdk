@@ -2,7 +2,7 @@
 
 ## Run it
 
-You need Node 22.15 or newer, pnpm and Docker.
+You need Node 24.12 or newer, pnpm and Docker.
 
 ```sh
 docker run -d --name rgsdk-pg -p 127.0.0.1:55433:5432 \
