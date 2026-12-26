@@ -158,6 +158,8 @@ const routes: Record<string, (query: URLSearchParams) => unknown> = {
   },
   '/redis-order': async () => {
     const order: string[] = [];
+    // The two clients have connections of their own, and either may reach Redis first.
+    await redis.set(key('o'), 'x');
     await Promise.all([
       redis.set(key('o'), 'x').then(() => order.push('set')),
       redis.incr(key('o')).catch(() => order.push('incr')),
