@@ -1,0 +1,40 @@
+{
+  "name": "@replayground/prisma",
+  "version": "0.1.0",
+  "description": "Shows what your app does with Prisma in Replayground.",
+  "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/prisma#readme",
+  "bugs": "https://github.com/replayground-dev/sdk/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/replayground-dev/sdk.git",
+    "directory": "packages/prisma"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@replayground/sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "prisma": "7.10.1"
+  },
+  "peerDependencies": {
+    "@prisma/client": ">=5 <8"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}
