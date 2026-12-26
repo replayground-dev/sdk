@@ -11,6 +11,7 @@ import {
   now,
   packError,
   succeed,
+  takeHold,
   tell,
   within,
   type AddonCommand,
@@ -22,6 +23,13 @@ interface Source {
   readonly data: unknown;
   readonly addon: Addon | undefined;
   readonly replayId: string | undefined;
+}
+/** Steps are read a moment later, when the app may have changed the object. */
+function keep(data: unknown): unknown {
+  if (Array.isArray(data)) return [...(data as unknown[])];
+  const isPlain =
+    typeof data === 'object' && data !== null && Object.getPrototypeOf(data) === Object.prototype;
+  return isPlain ? { ...data } : data;
 }
 const pack = ({ title, data, addon, replayId }: Source, result: unknown): unknown[] => {
   let details: readonly Detail[] | undefined;
@@ -76,7 +84,7 @@ export const customSteps: Connection = {
     return run(
       begin<Source, unknown>(
         'custom',
-        { addon: undefined, data, replayId: undefined, title },
+        { addon: undefined, data: keep(data), replayId: undefined, title },
         pack,
       ),
       work,
@@ -111,6 +119,7 @@ function replayAddon({ addon: name, commandId, data }: AddonCommand): void {
       pack,
       true,
     );
+    note.hold = takeHold(commandId);
     const { replay } = addon;
     void Promise.resolve(run<unknown>(note, () => replay(input))).catch(() => undefined);
     tell({ result: { commandId, ok: true }, type: 'replayed' });
@@ -132,7 +141,11 @@ export function useAddon(addon: Addon): void {
   handleAddonReplays(replayAddon);
   tell({ name: addon.name, replay: addon.replay !== undefined, type: 'addon' });
   const open = (title: string, data: unknown): Note =>
-    begin<Source, unknown>('custom', { addon, data, replayId: undefined, title }, pack) as Note;
+    begin<Source, unknown>(
+      'custom',
+      { addon, data: keep(data), replayId: undefined, title },
+      pack,
+    ) as Note;
   addon.capture({
     start(title, data): OpenStep<unknown> {
       if (!isAddonOn(addon.name) || current() === undefined)

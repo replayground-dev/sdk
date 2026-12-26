@@ -1,4 +1,4 @@
-import { begin, current, fail, isRecording, succeed } from '../notes.js';
+import { begin, fail, isIdle, succeed } from '../notes.js';
 
 interface Message {
   readonly from?: unknown;
@@ -22,6 +22,14 @@ function address(value: unknown): string {
   };
   return typeof name === 'string' && name !== '' ? `${name} <${text(email)}>` : text(email);
 }
+/** Apps often send one message object to many people, and change it in between. */
+const keep = ({ from, html, subject, text: plain, to }: Message): Message => ({
+  from,
+  html,
+  subject,
+  text: plain,
+  to: Array.isArray(to) ? [...(to as unknown[])] : to,
+});
 const pack = (message: Message): unknown[] => [
   address(message.from),
   address(message.to),
@@ -33,8 +41,8 @@ const pack = (message: Message): unknown[] => [
 export function watchNodemailer(library: { readonly prototype: Mailer }): void {
   const { sendMail } = library.prototype;
   library.prototype.sendMail = function replaygroundSend(message, callback) {
-    if (!isRecording() || current() === undefined) return sendMail.call(this, message, callback);
-    const note = begin('email', message ?? {}, pack);
+    if (isIdle()) return sendMail.call(this, message, callback);
+    const note = begin('email', keep(message ?? {}), pack);
     if (note.hold !== undefined) {
       note.held = true;
       const info = {
