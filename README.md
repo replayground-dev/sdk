@@ -1,6 +1,14 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/replayground-dev/.github/main/profile/banner-dark.png">
+  <img alt="Replayground. See everything your app does after a click." src="https://raw.githubusercontent.com/replayground-dev/.github/main/profile/banner-light.png">
+</picture>
+
 # Replayground SDK
 
 [Replayground](https://github.com/replayground-dev) is a local debugger for TypeScript apps. It shows what one click did across your web app, queue, worker, database and email, and lets you run it again. This repository is the open part: the code that runs inside your app.
+
+> [!IMPORTANT]
+> The packages are not on npm yet. Until this notice is gone, do not install anything called `@replayground/…` from there, because it is not ours.
 
 ```sh
 npm install --save-dev @replayground/sdk
