@@ -44,10 +44,10 @@ async function run(path: string): Promise<{ request: StepEvent; steps: StepEvent
 before(async () => {
   const port = await server.listen();
   const args = ['--conditions=development'];
-  [app, plain] = await Promise.all([
-    startApp('app.ts', { args, env: { TEST_PREFIX: `on${process.pid}` }, server: port }),
-    startApp('app.ts', { args, env: { TEST_PREFIX: `off${process.pid}` } }),
-  ]);
+  // One after the other: both create the same tables, and Postgres can refuse that at the same moment.
+  // An app that did start is then also known to `after`, or it would keep this file from ending.
+  app = await startApp('app.ts', { args, env: { TEST_PREFIX: `on${process.pid}` }, server: port });
+  plain = await startApp('app.ts', { args, env: { TEST_PREFIX: `off${process.pid}` } });
   await until(() => server.connected, 'the SDK to connect');
 });
 after(async () => {

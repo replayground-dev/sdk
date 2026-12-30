@@ -32,10 +32,9 @@ const short = ({ sql, status }: StepEvent): string => `${status} ${sql}`;
 
 before(async () => {
   const port = await server.listen();
-  [app, plain] = await Promise.all([
-    startApp('stores.ts', { env: { TEST_PREFIX: `on${process.pid}` }, server: port }),
-    startApp('stores.ts', { env: { TEST_PREFIX: `off${process.pid}` } }),
-  ]);
+  // One after the other, so that `after` can stop the first when the second does not start.
+  app = await startApp('stores.ts', { env: { TEST_PREFIX: `on${process.pid}` }, server: port });
+  plain = await startApp('stores.ts', { env: { TEST_PREFIX: `off${process.pid}` } });
   await until(() => server.connected, 'the SDK to connect');
 });
 after(async () => {
