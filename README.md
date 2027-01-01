@@ -5,10 +5,7 @@
 
 # Replayground SDK
 
-[Replayground](https://github.com/replayground-dev) is a local debugger for TypeScript apps. It shows what one click did across your web app, queue, worker, database and email, and lets you run it again. This repository is the open part: the code that runs inside your app.
-
-> [!IMPORTANT]
-> The packages are not on npm yet. Until this notice is gone, do not install anything called `@replayground/…` from there, because it is not ours.
+[Replayground](https://replayground.vercel.app) is a local debugger for TypeScript apps. It shows what one click did across your web app, queue, worker, database and email, and lets you run it again. This repository is the open part: the code that runs inside your app.
 
 ```sh
 npm install --save-dev @replayground/sdk
