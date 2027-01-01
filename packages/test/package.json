@@ -5,6 +5,7 @@
   "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/test#readme",
   "bugs": "https://github.com/replayground-dev/sdk/issues",
   "license": "MIT",
+  "author": "Itamar Hanan",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/replayground-dev/sdk.git",
