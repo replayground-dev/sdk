@@ -25,7 +25,7 @@ const words = (name: string): string =>
 // fixed length or a single place to start in a run of letters. Otherwise the time would grow
 // with the square of the text.
 const SECRET_IN_URL =
-  /([?&#])([^=&#?\s]{0,64}(?:token|secret|key|code|signature|password|auth|otp|state|session|jwt)[^=&#?\s]{0,64})=([^&#\s"'<>]+)/giu;
+  /([?&#](?:(?:amp|#?38|#?x26);)?)([^=&#?\s"'(){};]{0,64}(?:token|secret|key|code|signature|password|auth|otp|state|session|jwt)[^=&#?\s"'(){};]{0,64})=([^&#\s"'<>]+)/giu;
 const SHORT_SECRET_IN_URL = /([?&#](?:[\w.-]{0,40}[_.-])?(?:sig|pwd|pass|sid|pin)=)[^&#\s"'<>]+/giu;
 /** The key of a table or a list, such as `primaryKey=id`. It opens nothing. */
 const PLAIN_KEY =
@@ -198,6 +198,49 @@ const isNamedPath = (name: string, value: string): boolean =>
   !value.split(/[\\/]/u).some((part) => OPENS.test(part));
 /** Whole addresses, and paths that stand alone. */
 const ADDRESS = /(?:\bhttps?:\/|(?<![\w.~:/%<-]))\/[^\s"'<>`]+/giu;
+
+/** Stands for an equals sign with the name of a column after it. No other text has this letter. */
+const COMPARED = '\ue000';
+/** Everything in SQL that may hold an equals sign of its own. What opens without an end comes last. */
+const SQL_PART =
+  /--[^\n]*|\/\*[\s\S]*?\*\/|(?<![\w$])e'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|(?<![\w$])\$([a-z_]\w*)?\$[\s\S]*?\$\1\$|"(?:[^"]|"")*"|(?<![<>!:=])=(?![>=])|['"]|\/\*|(?<![\w$])\$(?:[a-z_]\w*)?\$/giu;
+const SQL_PART_MYSQL =
+  /--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"\\]|\\[\s\S]|"")*"|`[^`]*`|(?<![<>!:=])=(?![>=])|['"`]|\/\*/gu;
+/** `b.token`, `"b"."token"`, `lower(` and `null`. A lone word may be a value without its quotes. */
+const SQL_NAME =
+  /\s{0,20}(?:(?:[a-z_][\w$]{0,80}|"[^"\n]{1,80}"|`[^`\n]{1,80}`)\.[a-z_"`]|[a-z_][\w$]{0,80}\s?\(|(?:null|default|true|false)\b)/iuy;
+/**
+ * SQL names columns where other text has values, as in `a.session_id = b.session_id`. Those equals
+ * signs are marked here, so that the name after one is not hidden. The text keeps its length.
+ * When it is not certain where a text in it ends, nothing is marked.
+ */
+export function markColumns(sql: string, isMysql: boolean): string {
+  if (sql.includes(COMPARED)) return sql;
+  const places: number[] = [];
+  for (const { 0: part, index } of sql.matchAll(isMysql ? SQL_PART_MYSQL : SQL_PART)) {
+    if (part === '=') {
+      SQL_NAME.lastIndex = index + 1;
+      // In MySQL, double quotes hold a text.
+      if (SQL_NAME.test(sql) && !(isMysql && /^\s*"/u.test(sql.slice(index + 1, index + 22))))
+        places.push(index);
+      continue;
+    }
+    const isUnsure =
+      /^(?:['"`]|\/\*|\$\w*\$)$/u.test(part) ||
+      (part.startsWith('/*') && part.includes('/*', 2)) ||
+      (!isMysql && part.startsWith("'") && part.includes('\\')) ||
+      (isMysql && /^--\S/u.test(part));
+    if (isUnsure) return sql;
+  }
+  let marked = '';
+  let end = 0;
+  for (const place of places) {
+    marked += sql.slice(end, place) + COMPARED;
+    end = place + 1;
+  }
+  return marked + sql.slice(end);
+}
+export const unmarkColumns = (sql: string): string => sql.replaceAll(COMPARED, '=');
 
 function replaceSecrets(text: string): string {
   let masked = text

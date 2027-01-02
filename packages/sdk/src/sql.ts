@@ -5,8 +5,10 @@ import {
   isLoginCode,
   isUuid,
   isSecretName,
+  markColumns,
   maskText,
   maskValue,
+  unmarkColumns,
 } from './mask.js';
 
 export interface QueryDescription {
@@ -94,6 +96,8 @@ const STARTS = new Set(
     ' ',
   ),
 );
+/** What stands after these only picks rows. It says nothing about what a query gives back. */
+const PICKS_ROWS = new Set(['where', 'having', 'on', 'limit', 'offset']);
 const STATEMENTS = new Set(['select', 'with', 'insert', 'update', 'delete']);
 
 /** 3 for the name of a secret, 2 for an id such as `session_id`, 1 for `code`, 0 for the rest. */
@@ -115,6 +119,7 @@ interface Frame {
   /** `json_build_object('name', value)` and its likes. */
   readonly isObject: boolean;
   isPicking: boolean;
+  clause: string;
   item: number;
   cases: number;
   isBetween: boolean;
@@ -157,6 +162,7 @@ function secretValues(sql: string, isMysql: boolean): SecretValues {
 
   const open = (isStatement: boolean, inherited: Level, isObject = false): Frame => ({
     cases: 0,
+    clause: '',
     inherited,
     isBetween: false,
     isObject,
@@ -202,7 +208,7 @@ function secretValues(sql: string, isMysql: boolean): SecretValues {
     if (text === ')') {
       const parent = stack.pop();
       if (parent === undefined) return;
-      if (frame.isPicking) settle(index);
+      if (frame.isPicking || PICKS_ROWS.has(frame.clause)) settle(index);
       parent.level = higher(parent.level, higher(frame.level, frame.pickedLevel));
       parent.values = joined(parent.values, joined(frame.values, frame.picked));
       frame = parent;
@@ -235,7 +241,13 @@ function secretValues(sql: string, isMysql: boolean): SecretValues {
     else if (word === 'and' || word === 'or') {
       if (frame.cases === 0) settle(index);
     } else if (frame.isStatement && frame.cases === 0 && STARTS.has(word) && before !== '.') {
+      // A query may give back what stands in its `from`, as in `select v from (select $1 as v) q`.
+      if (frame.clause === 'from' || frame.clause === 'join') {
+        frame.picked = joined(frame.picked, frame.values);
+        frame.values = [];
+      }
       settle(index);
+      frame.clause = word;
       if (word === 'from') frame.inherited = frame.level = 0;
       frame.isPicking = word === 'select';
       frame.item = 0;
@@ -370,7 +382,7 @@ export const maskParams = (
 
 /** Hides values written straight into the SQL. */
 export function maskSql(source: string, isMysql = false): string {
-  let sql = source.slice(0, MAX_SQL);
+  let sql = markColumns(source.slice(0, MAX_SQL), isMysql);
   const parts: [from: number, to: number][] = [];
   const insert = insertedRows(sql, isMysql);
   for (const row of insert?.rows ?? []) {
@@ -400,5 +412,5 @@ export function maskSql(source: string, isMysql = false): string {
     end = to;
   }
   sql = masked + sql.slice(end);
-  return maskText(sql).slice(0, 20_000);
+  return unmarkColumns(maskText(sql)).slice(0, 20_000);
 }

@@ -248,6 +248,40 @@ test('hides values that are written into the SQL', () => {
   assert.equal(maskSql(kept), kept);
 });
 
+test('keeps the names of columns that are compared with a secret column', () => {
+  for (const [sql, isMysql] of [
+    ['select 1 from a join b on a.session_id = b.session_id', false],
+    ['select 1 from "a" join "b" on "a"."token" = "b"."token"', false],
+    ['select 1 from `a` join `b` on `a`.`token` = `b`.`token`', true],
+    ['update users set token = null, password = crypt($1, password)', false],
+    [
+      'insert into s (token) values ($1) on conflict (token) do update set token = excluded.token',
+      false,
+    ],
+    ["select 1 from a where note = 'it''s' and a.token = b.token", false],
+  ] as const)
+    assert.equal(maskSql(sql, isMysql), sql);
+  // Outside a comparison of columns, the same text is a secret.
+  for (const [sql, isMysql] of [
+    ['select 1 where password = hunter2', false],
+    ['select 1 /* password=hunter2.x */', false],
+    ['select 1 -- password=hunter2.x', false],
+    ["select 1 where note = 'password=hunter2.x'", false],
+    ['select $$password=hunter2.x$$', false],
+    ['select 1 where password = "hunter2.x"', true],
+    // Where a text ends is easy to get wrong in each of these.
+    ["select E'it\\'s password=hunter2.x'", false],
+    ["select 'a\\', 'password=hunter2.x'", false],
+    ["select 1 as \"user's\", 'password=hunter2.x'", false],
+    ['select $b1$password=hunter2.x$b1$', false],
+    ['select 1 /* a /* b */ password=hunter2.x */', false],
+    ['select 1 # password=hunter2.x', true],
+    ["select 'cookie: abc'\n, 'password=hunter2.x'", false],
+    ["select 'password=hunter2.x", false],
+  ] as const)
+    assert.doesNotMatch(maskSql(sql, isMysql), /hunter2/u, sql);
+});
+
 test('finds secret values behind the question marks of MySQL', () => {
   const hidden = (sql: string, values: unknown[]): string[] => {
     return maskParams(values, describeQuery(fromMysql(sql)));
@@ -295,6 +329,15 @@ test('hides values that share a comparison with a secret column', () => {
       [2, 3],
     ],
     ['select id from users where (name = $1 or name = $2) and (id = $3 and pin = $4)', [4]],
+    ['select id from s where session_id in (select session_id from e where path = $1)', []],
+    ['with e as (select session_id from s where path ~* $1) select session_id from e', []],
+    ['select id from u where token = (select token from r where name = $1 limit $2)', []],
+    ['select id from u where id in (select id from r where a = $1 and token = $2)', [2]],
+    ['select id from u where token = (select $1)', [1]],
+    ['select id from u where token = (select v from (select $1 as v) q)', [1]],
+    ['select id from u where token = (select v from (select $1 as v) q where v <> $2)', [1]],
+    ['select id from u where token = (select h from (values ($1)) as t(h))', [1]],
+    ["select id from u where token = (select digest from digest($1, 'sha256') digest)", [1]],
   ];
   for (const [sql, hidden] of cases) {
     const masked = maskParams(['v1', 'v2', 'v3', 'v4'], describeQuery(sql));
@@ -448,6 +491,22 @@ test('a new name also counts for what was read before', () => {
   }
   assert.match(ask(3), /v3/u);
   assert.equal(maskText(line), line);
+});
+
+test('hides what signs in behind a link that is written for HTML', () => {
+  for (const name of ['code', 'state', 'signature', 'X-Amz-Signature', 'oobCode', 'token'])
+    for (const and of ['&', '&amp;', '&#38;', '&#x26;'])
+      assert.doesNotMatch(
+        maskHtml(`<a href="https://x.dev/cb?a=1${and}${name}=Zq81xKpL0w">go</a>`),
+        /Zq81/u,
+        `${and}${name}`,
+      );
+});
+
+test('does not take a line of code for an address', () => {
+  const line = "const path = url.split('?')[0]; if (!path) { response.statusCode = 404; }";
+  for (const code of [line, line.replaceAll(' ', '')]) assert.equal(maskText(code), code);
+  assert.equal(maskText('/a?state[token]=abcdef'), '/a?state[token]=[masked]');
 });
 
 test('keeps timestamps, ids and paths as they are', () => {
