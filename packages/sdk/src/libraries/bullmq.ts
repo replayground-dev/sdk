@@ -149,36 +149,108 @@ interface FlowProducer {
 }
 
 /** Flows put whole trees of jobs in the queue without `Job.create`. */
-export function holdFlows(library: { readonly prototype: FlowProducer }): void {
+export function watchFlows(library: { readonly prototype: FlowProducer }): void {
   const { add, addBulk } = library.prototype;
-  const keepNode = (producer: FlowProducer, node: FlowNode): HeldNode => {
+  const enqueueNode = (producer: FlowProducer, node: FlowNode): Note<Queued, string> => {
     const prefix = node.prefix ?? producer.opts?.prefix;
     const owner = { name: node.queueName, ...(prefix === undefined ? {} : { opts: { prefix } }) };
-    const job = keepOut(enqueue(owner, node.name, node.data), node.name, node.data);
+    return enqueue(owner, node.name, node.data);
+  };
+  const keepNode = (producer: FlowProducer, node: FlowNode): HeldNode => {
+    const job = keepOut(enqueueNode(producer, node), node.name, node.data);
     return node.children === undefined
       ? { job }
       : { children: node.children.map((child) => keepNode(producer, child)), job };
   };
+  const listNodes = (nodes: readonly FlowNode[]): readonly FlowNode[] =>
+    nodes.flatMap((node) => [node, ...listNodes(node.children ?? [])]);
+  /** The answer has the shape of the flow, so both lists are in the same order. */
+  const listJobs = (nodes: readonly HeldNode[]): readonly Job[] =>
+    nodes.flatMap(({ children, job }) => [job, ...listJobs(children ?? [])]);
+  const follow = <T>(
+    producer: FlowProducer,
+    flows: readonly FlowNode[],
+    start: () => Promise<T>,
+    read: (answer: T) => readonly HeldNode[],
+  ): Promise<T> => {
+    let notes: readonly Note<Queued, string>[] = [];
+    try {
+      notes = listNodes(flows).map((node) => enqueueNode(producer, node));
+    } catch {
+      // BullMQ itself says what is wrong with a flow that cannot be read.
+    }
+    const added = start();
+    // The app gets this promise, so an error that it does not handle stays unhandled.
+    return added.then(
+      (answer) => {
+        // BullMQ answers nothing while it closes.
+        const jobs = answer === undefined ? [] : listJobs(read(answer));
+        notes.forEach((note, index) => succeed(note, jobs[index]?.id));
+        return answer;
+      },
+      (error: unknown) => {
+        notes.forEach((note) => fail(note, error));
+        throw error;
+      },
+    );
+  };
   library.prototype.add = function replaygroundFlow(flow, options) {
-    if (current()?.hold === undefined) return add.call(this, flow, options);
-    return Promise.resolve(keepNode(this, flow));
+    if (isIdle()) return add.call(this, flow, options);
+    if (current()?.hold !== undefined) return Promise.resolve(keepNode(this, flow));
+    return follow(
+      this,
+      [flow],
+      () => add.call(this, flow, options),
+      (answer) => [answer as HeldNode],
+    );
   };
   library.prototype.addBulk = function replaygroundFlows(flows) {
-    if (current()?.hold === undefined) return addBulk.call(this, flows);
-    return Promise.resolve(flows.map((flow) => keepNode(this, flow)));
+    if (isIdle()) return addBulk.call(this, flows);
+    if (current()?.hold !== undefined)
+      return Promise.resolve(flows.map((flow) => keepNode(this, flow)));
+    return follow(
+      this,
+      flows,
+      () => addBulk.call(this, flows),
+      (answer) => answer as readonly HeldNode[],
+    );
   };
 }
 
-/** Repeated jobs are stored by classes of their own, which get the job's name and data. */
-export function holdSchedule(prototype: object, method: string, nameAt: number): void {
+/**
+ * Repeated jobs are stored by classes of their own, which get the job's name and data. The older
+ * ones end in `Job.create`, which is noted already, so those are only kept out of a held replay.
+ */
+export function watchSchedule(
+  prototype: object,
+  method: string,
+  nameAt: number,
+  isNotedLater = false,
+): void {
   const owner = prototype as Record<string, (this: Owner, ...args: unknown[]) => unknown>;
   const original = owner[method];
   if (original === undefined) return;
   owner[method] = function replaygroundSchedule(...args) {
-    if (current()?.hold === undefined) return original.apply(this, args);
+    // A worker plans the next round by itself after each one.
+    const isNextRound =
+      (args.at(-1) as { readonly producerId?: unknown } | undefined)?.producerId !== undefined;
+    if (isIdle() || isNextRound || (isNotedLater && current()?.hold === undefined))
+      return original.apply(this, args);
     const name = String(args[nameAt]);
     const data = args[nameAt + 1];
-    return Promise.resolve(keepOut(enqueue(this, name, data), name, data));
+    const note = enqueue(this, name, data);
+    if (note.hold !== undefined) return Promise.resolve(keepOut(note, name, data));
+    const planned = original.apply(this, args) as Promise<Job | undefined>;
+    return planned.then(
+      (job) => {
+        succeed(note, job?.id);
+        return job;
+      },
+      (error: unknown) => {
+        fail(note, error);
+        throw error;
+      },
+    );
   };
 }
 

@@ -6,7 +6,13 @@ import { isMainThread } from 'node:worker_threads';
 import { connection, setConnection } from './api.js';
 import type { Config } from './config.js';
 import { customSteps, useAddon } from './custom.js';
-import { holdFlows, holdSchedule, watchJobs, watchKeys, watchWorker } from './libraries/bullmq.js';
+import {
+  watchFlows,
+  watchSchedule,
+  watchJobs,
+  watchKeys,
+  watchWorker,
+} from './libraries/bullmq.js';
 import { holdFetch, watchFetch, watchHttpClient, watchRequests } from './libraries/http.js';
 import { watchLogs } from './libraries/logs.js';
 import { watchMysql } from './libraries/mysql.js';
@@ -105,23 +111,23 @@ if (process.env['REPLAYGROUND'] !== '1') {
         file: /\/bullmq\/dist\/(?:esm|cjs)\/classes\/flow-producer\.js$/u,
         library: 'bullmq',
         name: 'FlowProducer',
-        watch: holdFlows,
+        watch: watchFlows,
       },
       {
         file: /\/bullmq\/dist\/(?:esm|cjs)\/classes\/job-scheduler\.js$/u,
         library: 'bullmq',
         name: 'JobScheduler',
         watch: ({ prototype }: { prototype: object }) =>
-          holdSchedule(prototype, 'upsertJobScheduler', 2),
+          watchSchedule(prototype, 'upsertJobScheduler', 2),
       },
       {
         file: /\/bullmq\/dist\/(?:esm|cjs)\/classes\/repeat\.js$/u,
         library: 'bullmq',
         name: 'Repeat',
         watch: ({ prototype }: { prototype: object }) => {
-          holdSchedule(prototype, 'updateRepeatableJob', 0);
+          watchSchedule(prototype, 'updateRepeatableJob', 0, true);
           // Its name in older versions.
-          holdSchedule(prototype, 'addNextRepeatableJob', 0);
+          watchSchedule(prototype, 'addNextRepeatableJob', 0, true);
         },
       },
       {
