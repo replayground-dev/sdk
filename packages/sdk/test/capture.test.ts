@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { after, before, test } from 'node:test';
 import type { HiddenError, ReadQuery, SavedRows, StepEvent } from '@replayground/protocol';
 import postgres from 'postgres';
@@ -58,6 +59,7 @@ after(async () => {
 for (const path of [
   '/postgres',
   '/pg',
+  '/cursors',
   '/order',
   '/unhandled',
   '/fetch',
@@ -296,6 +298,38 @@ test('a held replay reaches no outside service and sends no email', async () => 
 
 const outcomesOf = async (start: string): Promise<string[]> =>
   ((await (await call('/outcomes')).json()) as string[]).filter((line) => line.startsWith(start));
+test('captures cursors and query objects once, and reads an email that is already written', async () => {
+  await call('/cursors');
+  const { steps } = await run('/cursors');
+  const queries = steps.filter(({ kind }) => kind === 'query');
+  assert.deepEqual(
+    queries.map(({ rows, status }) => [status, rows]),
+    [
+      ['ok', 5],
+      ['ok', 4],
+      ['failed', 0],
+      ['ok', 1],
+      ['failed', 0],
+      ['ok', 0],
+      ['ok', 2],
+      ['ok', 5],
+      ['ok', 5],
+      ['failed', 0],
+      ['failed', 0],
+      ['ok', 3],
+      ['ok', 1],
+      ['ok', 0],
+    ],
+    queries.map(({ sql }) => sql).join(),
+  );
+  await call('/raw-email');
+  const { email } = (await run('/raw-email')).steps.find(({ kind }) => kind === 'email') ?? {};
+  assert.deepEqual(
+    [email?.from, email?.to, email?.subject, email?.text],
+    ['a@test.dev', 'b@test.dev, c@test.dev', 'Written', 'Hello'],
+  );
+});
+
 async function runJob(name: string): Promise<StepEvent> {
   const known = new Set(server.all('job').map(({ id }) => id));
   await call('/queue', { body: name, method: 'POST' });
@@ -439,6 +473,14 @@ test('a held replay queues no job, and stops clients that it cannot answer', asy
     200,
   ]);
   const { request } = await run('/spreads');
+  const queued = [...server.steps.values()].filter(
+    ({ contextId, kind }) => contextId === request.contextId && kind === 'enqueue',
+  );
+  assert.deepEqual(
+    queued.map(({ job, title }) => [title, job?.queue, (job?.id ?? '') !== '']),
+    ['Parent', 'Child', 'Repeated', 'Single', 'Bulk'].map((title) => [title, 'later', true]),
+    'flows and repeated jobs are followed like any other job',
+  );
   const before = await counts();
   server.send({
     command: { commandId: 'h1', hold: [], kind: 'request', sealed: request.sealed ?? '' },
@@ -552,6 +594,45 @@ test('replays a request with its original body, cookies and signature', async ()
   );
   assert.equal(again.payload, request.payload);
   assert.equal(again.statusCode, 200);
+});
+
+test('replays a request whose visitor closed the connection right away', async () => {
+  const response = await fetch(`http://127.0.0.1:${app.port}/outcomes?closed=1`, {
+    headers: { connection: 'close' },
+  });
+  await response.text();
+  const { sealed = '' } = await until(
+    () => server.all('request').find(({ url }) => url?.includes('closed=1')),
+    'the request',
+  );
+  server.send({ command: { commandId: 'c4', kind: 'request', sealed }, type: 'replay' });
+  const again = await until(
+    () => server.all('request').find(({ replayId }) => replayId === 'c4'),
+    'the replayed request',
+  );
+  assert.equal(again.statusCode, 200);
+});
+
+test('offers no replay of a body that it does not have in full', async () => {
+  const chunk = Buffer.alloc(64 * 1024, 97);
+  const named = (name: string): Promise<StepEvent> =>
+    until(() => server.all('request').find(({ url }) => url?.includes(name)), name);
+  const send = (name: string, size: number, count: number): http.ClientRequest => {
+    const request = http.request({
+      headers: { 'content-length': String(size) },
+      method: 'POST',
+      path: `/outcomes?${name}`,
+      port: app.port,
+    });
+    request.on('error', () => undefined).on('response', (response) => response.resume());
+    for (let index = 0; index < count; index += 1) request.write(chunk);
+    return request;
+  };
+  // Four of these fill the space exactly, so the fifth is the one that is missing.
+  send('five', chunk.length * 5, 5).end();
+  assert.equal((await named('five')).sealed, undefined);
+  send('four', chunk.length * 4, 4).end();
+  assert.notEqual((await named('four')).sealed, undefined);
 });
 
 test('masks secrets before anything leaves the app', async () => {

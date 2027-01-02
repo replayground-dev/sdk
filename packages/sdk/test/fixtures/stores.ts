@@ -156,6 +156,12 @@ const routes: Record<string, (query: URLSearchParams) => unknown> = {
       await redis.del(key('hash'), key('a'), key('b')),
     ].map((value) => (value instanceof Buffer ? value.toString() : value));
   },
+  '/less-usual': async () => [
+    (await redis.scan(0, 'MATCH', key('scan*')))[1],
+    await node.sendCommand(['SET', key('raw'), 'x']),
+    await node.sendCommand(['GET', key('raw')]),
+    (await db.query('select ? + 1 as two', [1]))[0],
+  ],
   '/redis-order': async () => {
     const order: string[] = [];
     // The two clients have connections of their own, and either may reach Redis first.

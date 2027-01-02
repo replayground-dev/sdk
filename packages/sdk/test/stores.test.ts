@@ -49,6 +49,7 @@ for (const path of [
   '/mysql-secrets',
   '/crowded?name=x',
   '/redis',
+  '/less-usual',
   '/redis-order',
   '/redis-unhandled',
   '/node-redis',
@@ -88,6 +89,35 @@ test('captures mysql2 queries of every kind once, with values, rows and errors',
   assert.equal(steps[1]?.write, true);
   assert.equal(steps[7]?.error?.code, 'ER_NO_SUCH_TABLE');
 });
+
+test('captures raw Redis commands once, and names searches and queries without a table', async () => {
+  const steps = await run('/less-usual');
+  assert.equal(steps.length, 4, steps.map(short).join());
+  assert.match(steps[0]?.title ?? '', /^Searched Redis for .*scan\*$/u);
+  assert.match(steps[1]?.sql ?? '', /^SET /u);
+  assert.match(steps[2]?.sql ?? '', /^GET /u);
+  assert.match(steps[3]?.title ?? '', /\? \+ 1/u);
+});
+
+for (const path of ['/mysql-unhandled', '/redis-unhandled'])
+  test(`${path} files an error that nobody caught under the request that caused it`, async () => {
+    // The connection was opened by an earlier request.
+    await read('/mysql');
+    await read('/redis');
+    const seen = JSON.parse(await read(path)) as string[];
+    const steps = await run(path);
+    const uncaught = (): string[] =>
+      [...server.steps.values()].flatMap(({ contextId, error, uncaught: is }) =>
+        is === true && contextId === steps[0]?.contextId ? [error?.message ?? ''] : [],
+      );
+    await until(() => uncaught().length >= seen.length, 'the uncaught errors');
+    assert.equal(uncaught().length, seen.length);
+    for (const text of uncaught())
+      assert.ok(
+        seen.some((line) => line.includes(text)),
+        text,
+      );
+  });
 
 test('files a query under the request that made it, even after waiting for a connection', async () => {
   const names = ['a', 'b', 'c', 'd', 'e', 'f'];

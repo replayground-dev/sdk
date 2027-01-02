@@ -7,6 +7,8 @@ import { step } from '@replayground/sdk';
 import { FlowProducer, Queue, Worker } from 'bullmq';
 import nodemailer from 'nodemailer';
 import pg from 'pg';
+import Cursor from 'pg-cursor';
+import QueryStream from 'pg-query-stream';
 import postgres from 'postgres';
 import * as undici from 'undici';
 
@@ -140,6 +142,63 @@ const routes: Record<string, (body: string) => unknown> = {
       }
     })(),
   ],
+  '/cursors': async () => {
+    const seen: unknown[] = [];
+    for await (const rows of sql`select n from generate_series(1, 5) n`.cursor(2))
+      seen.push(rows.length);
+    await sql`select n from generate_series(1, 4) n`.cursor(3, (rows) => {
+      seen.push(rows.length);
+    });
+    seen.push(await attempt(() => sql`select 1 / 0`.cursor(1, () => undefined)));
+    const client = await pool.connect();
+    for (const text of ['select 6 as six', 'select * from missing_query'])
+      seen.push(
+        await new Promise((resolve) => {
+          const query = new pg.Query(text);
+          const rows: unknown[] = [];
+          query.on('row', (row: unknown) => rows.push(row));
+          query.on('end', () => resolve(rows));
+          query.on('error', (error: unknown) => resolve(message(error)));
+          client.query(query);
+        }),
+      );
+    await client.query('create temp table written (n int)');
+    await new Promise((resolve) => {
+      const query = new pg.Query('insert into written values (1), (2)');
+      query.on('end', resolve);
+      client.query(query);
+    });
+    for (const text of ['select generate_series(1, 5) n', 'select 1 / $1::int as n']) {
+      const cursor = client.query(new Cursor(text, text.includes('$1') ? [0] : []));
+      seen.push(
+        await attempt(async () => [(await cursor.read(2)).length, (await cursor.read(9)).length]),
+      );
+      await cursor.close();
+      const stream = client.query(
+        new QueryStream(text, text.includes('$1') ? [0] : [], { batchSize: 2 }),
+      );
+      seen.push(
+        await attempt(async () => {
+          let count = 0;
+          for await (const _ of stream) count += 1;
+          return count;
+        }),
+      );
+    }
+    // One that is closed early, as a page that only shows the start of a list does.
+    const early = client.query(new Cursor('select generate_series(1, 500) n'));
+    seen.push((await early.read(3)).length);
+    await early.close();
+    seen.push((await client.query('select 7 as seven')).rows);
+    await client.query('drop table written');
+    client.release();
+    return seen;
+  },
+  '/raw-email': async () => {
+    const raw =
+      'From: a@test.dev\r\nTo: b@test.dev,\r\n c@test.dev\r\nSubject: Written\r\n\r\nHello';
+    await mail.sendMail({ envelope: { from: 'a@test.dev', to: 'b@test.dev' }, raw });
+  },
   // Which continuation runs first must not depend on the SDK.
   '/order': async () => {
     const order: string[] = [];
