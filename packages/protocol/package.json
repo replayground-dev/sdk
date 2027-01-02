@@ -1,6 +1,6 @@
 {
   "name": "@replayground/protocol",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Message types shared by the Replayground SDK and the local server.",
   "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/protocol#readme",
   "bugs": "https://github.com/replayground-dev/sdk/issues",

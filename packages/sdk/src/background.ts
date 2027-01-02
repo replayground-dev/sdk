@@ -25,7 +25,7 @@ import { readError, readNote, stepId, type SealedRequest } from './read.js';
 import { seal, unseal } from './seal.js';
 import type { Undoable } from './undo.js';
 
-const SDK_VERSION = '0.1.0';
+const SDK_VERSION = '0.1.1';
 const RECONNECT_MS = 1000;
 const MAX_WAITING_STEPS = 5000;
 const HELLO_MS = 5000;

@@ -1,6 +1,6 @@
 {
   "name": "@replayground/test",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Runs a job that Replayground saved as a test, with Vitest or node:test.",
   "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/test#readme",
   "bugs": "https://github.com/replayground-dev/sdk/issues",

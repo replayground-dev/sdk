@@ -1,6 +1,6 @@
 {
   "name": "@replayground/prisma",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shows what your app does with Prisma in Replayground.",
   "homepage": "https://github.com/replayground-dev/sdk/tree/main/packages/prisma#readme",
   "bugs": "https://github.com/replayground-dev/sdk/issues",
