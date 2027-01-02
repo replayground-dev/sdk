@@ -196,22 +196,27 @@ export function watchPostgresClients({ create, onClient }: Clients): void {
   });
 }
 
-/** For each batch of rows, a cursor in a loop gets new functions. So this watches the places for them. */
-function watchCursor(query: Query, note: Note<Query, number>): void {
-  let { cursorFn, reject, resolve } = query;
+/** For each batch of rows, a cursor in a loop gets new functions. So this watches their place. */
+function countRows(query: Query): () => number {
+  let { cursorFn } = query;
   let count = 0;
+  Object.defineProperty(query, 'cursorFn', {
+    configurable: true,
+    get: () =>
+      cursorFn
+        ? (rows: readonly unknown[]) => {
+            count += rows.length;
+            return cursorFn?.(rows);
+          }
+        : cursorFn,
+    set: (next: typeof cursorFn) => void (cursorFn = next),
+  });
+  return () => count;
+}
+function watchCursor(query: Query, note: Note<Query, number>): void {
+  let { reject, resolve } = query;
+  const count = countRows(query);
   Object.defineProperties(query, {
-    cursorFn: {
-      configurable: true,
-      get: () =>
-        cursorFn === undefined
-          ? undefined
-          : (rows: readonly unknown[]) => {
-              count += rows.length;
-              return cursorFn?.(rows);
-            },
-      set: (next: typeof cursorFn) => void (cursorFn = next),
-    },
     reject: {
       configurable: true,
       get: () => (error: unknown) => {
@@ -223,7 +228,7 @@ function watchCursor(query: Query, note: Note<Query, number>): void {
     resolve: {
       configurable: true,
       get: () => (value: unknown) => {
-        succeed(note, count);
+        succeed(note, count());
         resolve(value);
       },
       set: (next: typeof resolve) => void (resolve = next),
@@ -236,6 +241,8 @@ export function watchPostgres(library: { readonly prototype: Query }): void {
   const { handle } = prototype;
   const Again = library as unknown as Again;
   const notes = new WeakMap<Query, Note<Query, number>>();
+  /** Version 4 answers a cursor with its last batch only. */
+  const counts = new WeakMap<Query, () => number>();
   /** Queries that already waited for the rows to be read. */
   const waited = new WeakSet<Query>();
   const isShared = Object.hasOwn(prototype, 'resolve');
@@ -243,7 +250,7 @@ export function watchPostgres(library: { readonly prototype: Query }): void {
     const { reject, resolve } = prototype;
     prototype.resolve = function replaygroundResolve(value) {
       const note = notes.get(this);
-      if (note !== undefined) succeed(note, countOf(value));
+      if (note !== undefined) succeed(note, counts.get(this)?.() ?? countOf(value));
       resolve.call(this, value);
     };
     prototype.reject = function replaygroundReject(error) {
@@ -254,7 +261,10 @@ export function watchPostgres(library: { readonly prototype: Query }): void {
   }
   const watch = (query: Query): void => {
     const note = begin('query', query, pack);
-    if (isShared) return void notes.set(query, note);
+    if (isShared) {
+      if (query.cursorFn) counts.set(query, countRows(query));
+      return void notes.set(query, note);
+    }
     if (query.cursorRows !== undefined) return watchCursor(query, note);
     const { resolve, reject } = query;
     query.resolve = function watched(this: unknown, value) {
