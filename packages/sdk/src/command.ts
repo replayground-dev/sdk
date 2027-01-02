@@ -36,6 +36,8 @@ const ALONE: Readonly<Record<string, string>> = {
   exec: 'Saved the Redis transaction',
   ping: 'Checked Redis',
 };
+/** Each value comes after the name of its field, or after its path in a document. */
+const NAMED_VALUES = /^(?:hsetex|xadd|json\.(?:set|mset|merge|strappend|arr(?:append|insert)))$/u;
 const LISTS = /^(?:hset|hmset|hsetnx)$/u;
 /** `session:<id>`: the part after one of these signs someone in. */
 const OPENS_ACCOUNT = /^(?:sess(?:ion)?s?|sid|otps?|invites?|resets?|verif(?:y|ication)|magic)$/iu;
@@ -82,6 +84,8 @@ export function readCommand([command, given, reply]: readonly unknown[]): Pick<
         : (parts[index - 1] ?? '').split(':').some(isSecretPart)
           ? HIDDEN
           : maskValue(part);
+    if (/^match$/iu.test(parts[index - 1] ?? '') && /scan$/u.test(name)) return maskKey(part);
+    if (NAMED_VALUES.test(name) && index > 1 && isSecretName(parts[index - 1] ?? '')) return HIDDEN;
     if (LISTS.test(name) && index % 2 === 0)
       return isSecretKey || isSecretName(parts[index - 1] ?? '') ? HIDDEN : maskValue(part);
     if (isSecretKey && !name.startsWith('h') && !READS.test(name) && !/expire/u.test(name))
@@ -99,16 +103,20 @@ export function readCommand([command, given, reply]: readonly unknown[]): Pick<
         : name === 'hgetall' && Array.isArray(reply)
           ? maskReply(pairs(reply))
           : maskReply(reply);
-  const about = shown[0] ?? '';
+  // A scan starts with its place in the list, which says nothing.
+  const match = parts.findIndex((part) => part.toLowerCase() === 'match');
+  const about = name === 'scan' ? (shown[match + 1] ?? '') : (shown[0] ?? '');
   return {
     kind: 'query',
     layer: 'database',
     sql: [name.toUpperCase(), ...shown.map(quote)].join(' ').slice(0, 20_000),
     title:
       ALONE[name] ??
-      (about === ''
-        ? `Ran ${name.toUpperCase()} in Redis`
-        : `${WORDS[name] ?? (isRead ? 'Read' : 'Changed')} ${about}`.slice(0, 120)),
+      (name === 'scan'
+        ? `Searched Redis for ${match === -1 ? 'all keys' : about}`.slice(0, 120)
+        : about === ''
+          ? `Ran ${name.toUpperCase()} in Redis`
+          : `${WORDS[name] ?? (isRead ? 'Read' : 'Changed')} ${about}`.slice(0, 120)),
     write: !isRead && name !== 'exec' && name !== 'discard',
     ...(response === '' ? {} : { response }),
   };

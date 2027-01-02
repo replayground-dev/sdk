@@ -1,6 +1,6 @@
 import { canAsk, type Row } from '../rows.js';
 import { canChange, databaseKey, getReady, isTracking } from '../undo.js';
-import { begin, current, fail, isRecording, succeed } from '../notes.js';
+import { begin, current, fail, isRecording, succeed, type Note } from '../notes.js';
 import { plainValues } from './postgres.js';
 
 type Callback = (error: unknown, result: unknown) => void;
@@ -31,6 +31,50 @@ const rowsOf = (result: unknown): number => {
     | undefined;
   return last?.rowCount ?? 0;
 };
+
+/** `new Query()`, `pg-cursor` and `pg-query-stream`. The client reports to them by these names. */
+interface Submitted {
+  readonly text?: unknown;
+  readonly values?: unknown;
+  readonly cursor?: Submitted;
+  handleCommandComplete?(...args: unknown[]): unknown;
+  handleDataRow?(...args: unknown[]): unknown;
+  handleError?(error: unknown, ...rest: unknown[]): unknown;
+  handleReadyForQuery?(...args: unknown[]): unknown;
+}
+function watchSubmitted(query: Submitted): void {
+  const { text, values } = typeof query.text === 'string' ? query : (query.cursor ?? query);
+  const { handleCommandComplete, handleDataRow, handleError, handleReadyForQuery } = query;
+  if (
+    typeof text !== 'string' ||
+    handleDataRow === undefined ||
+    handleError === undefined ||
+    handleReadyForQuery === undefined
+  )
+    return;
+  const source = { text, values: Array.isArray(values) ? (values as unknown[]) : [] };
+  const note: Note<Source, number> = begin('query', source, pack);
+  let rows = 0;
+  query.handleDataRow = function watched(...args) {
+    rows += 1;
+    return handleDataRow.apply(this, args);
+  };
+  if (handleCommandComplete !== undefined)
+    query.handleCommandComplete = function watched(...args) {
+      // A write without `returning` gives no rows, only a text such as `INSERT 0 2`.
+      const tag = (args[0] as { readonly text?: unknown } | undefined)?.text;
+      if (rows === 0) rows = Number(/ (\d+)$/u.exec(String(tag))?.[1] ?? 0);
+      return handleCommandComplete.apply(this, args);
+    };
+  query.handleError = function watched(...args) {
+    fail(note, args[0]);
+    return handleError.apply(this, args);
+  };
+  query.handleReadyForQuery = function watched(...args) {
+    succeed(note, rows);
+    return handleReadyForQuery.apply(this, args);
+  };
+}
 
 export function watchPg(library: { readonly prototype: Client }): void {
   const { connect, query } = library.prototype;
@@ -105,13 +149,10 @@ export function watchPg(library: { readonly prototype: Client }): void {
       | null
       | undefined;
     const text = typeof config === 'string' ? config : options?.text;
-    // Cursors and streams report through their own object, so they are left alone.
-    if (
-      !isRecording() ||
-      typeof text !== 'string' ||
-      typeof options?.submit === 'function' ||
-      current() === undefined
-    ) {
+    if (!isRecording() || current() === undefined)
+      return query.call(this, config, values, callback);
+    if (typeof options?.submit === 'function') watchSubmitted(options as Submitted);
+    if (typeof text !== 'string' || typeof options?.submit === 'function') {
       return query.call(this, config, values, callback);
     }
 

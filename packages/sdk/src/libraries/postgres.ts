@@ -16,6 +16,9 @@ interface Query {
   readonly built?: { readonly text: string; readonly values: readonly unknown[] } | null;
   /** The queries of a batch, which are settled one by one. */
   readonly parts?: readonly Query[];
+  /** Both are set by `cursor`. */
+  readonly cursorRows?: number;
+  cursorFn?: ((rows: readonly unknown[]) => unknown) | undefined;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
   handle(): Promise<unknown>;
@@ -193,6 +196,41 @@ export function watchPostgresClients({ create, onClient }: Clients): void {
   });
 }
 
+/** For each batch of rows, a cursor in a loop gets new functions. So this watches the places for them. */
+function watchCursor(query: Query, note: Note<Query, number>): void {
+  let { cursorFn, reject, resolve } = query;
+  let count = 0;
+  Object.defineProperties(query, {
+    cursorFn: {
+      configurable: true,
+      get: () =>
+        cursorFn === undefined
+          ? undefined
+          : (rows: readonly unknown[]) => {
+              count += rows.length;
+              return cursorFn?.(rows);
+            },
+      set: (next: typeof cursorFn) => void (cursorFn = next),
+    },
+    reject: {
+      configurable: true,
+      get: () => (error: unknown) => {
+        fail(note, error);
+        reject(error);
+      },
+      set: (next: typeof reject) => void (reject = next),
+    },
+    resolve: {
+      configurable: true,
+      get: () => (value: unknown) => {
+        succeed(note, count);
+        resolve(value);
+      },
+      set: (next: typeof resolve) => void (resolve = next),
+    },
+  });
+}
+
 export function watchPostgres(library: { readonly prototype: Query }): void {
   const { prototype } = library;
   const { handle } = prototype;
@@ -217,6 +255,7 @@ export function watchPostgres(library: { readonly prototype: Query }): void {
   const watch = (query: Query): void => {
     const note = begin('query', query, pack);
     if (isShared) return void notes.set(query, note);
+    if (query.cursorRows !== undefined) return watchCursor(query, note);
     const { resolve, reject } = query;
     query.resolve = function watched(this: unknown, value) {
       succeed(note, countOf(value));

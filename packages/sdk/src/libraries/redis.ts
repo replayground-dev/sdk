@@ -123,6 +123,7 @@ export function watchIoredis(library: { readonly prototype: Ioredis }): void {
 }
 
 interface NodeRedis {
+  sendCommand(args: readonly unknown[], ...rest: unknown[]): Promise<unknown>;
   _executeCommand(
     command: unknown,
     parser: { readonly redisArgs: readonly unknown[] },
@@ -137,6 +138,7 @@ interface NodeRedis {
     ...rest: unknown[]
   ): Promise<readonly unknown[]>;
 }
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : '');
 function open(sent: readonly unknown[]): Note<Source, unknown> | undefined {
   const [first, ...parts] = sent;
   const name = String(first).toLowerCase();
@@ -149,12 +151,41 @@ function open(sent: readonly unknown[]): Note<Source, unknown> | undefined {
  */
 export function watchNodeRedis(library: { readonly prototype: NodeRedis }): void {
   const { prototype } = library;
-  const { _executeCommand } = prototype;
+  const { _executeCommand, sendCommand } = prototype;
   // Version 4 keeps these private.
   if (typeof _executeCommand !== 'function') throw new Error('Not supported');
+  /** The client's own methods end in `sendCommand` too, and are noted before that. */
+  let isInside = false;
+  prototype.sendCommand = function replaygroundSend(args, ...rest) {
+    const isNoted = isInside || !isRecording() || current() === undefined || !Array.isArray(args);
+    const note = isNoted ? undefined : open(args);
+    const running = sendCommand.call(this, args, ...rest);
+    if (note === undefined) return running;
+    // The app gets this promise, so an error that it does not handle stays unhandled.
+    return running.then(
+      (reply) => {
+        succeed(note, reply);
+        return reply;
+      },
+      (error: unknown) => {
+        // The client sends the whole script next, so for the app nothing failed.
+        const isFirstUse =
+          /^evalsha/iu.test(String(args[0])) && messageOf(error).startsWith('NOSCRIPT');
+        if (isFirstUse) succeed(note);
+        else fail(note, error);
+        throw error;
+      },
+    );
+  };
   prototype._executeCommand = function replaygroundCommand(command, parser, ...rest) {
     const note = isRecording() && current() !== undefined ? open(parser.redisArgs) : undefined;
-    const running = _executeCommand.call(this, command, parser, ...rest);
+    isInside = true;
+    let running: Promise<unknown>;
+    try {
+      running = _executeCommand.call(this, command, parser, ...rest);
+    } finally {
+      isInside = false;
+    }
     if (note !== undefined)
       running.then(
         (reply) => succeed(note, reply),
