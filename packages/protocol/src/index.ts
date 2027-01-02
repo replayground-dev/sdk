@@ -94,6 +94,8 @@ export interface StepEvent {
   readonly replayId?: string;
   /** Answered from the recording. Nothing left the app. */
   readonly held?: boolean;
+  /** An error that nothing in the app caught. Usually it stopped the app. */
+  readonly uncaught?: true;
   readonly addon?: string;
   readonly icon?: string;
   readonly details?: readonly Detail[];
