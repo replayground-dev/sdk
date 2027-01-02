@@ -34,17 +34,23 @@ const serverPort = Number(process.env['REPLAYGROUND_PORT'] ?? DEFAULT_PORT);
 const MAX_LINE = 64 * 1024 * 1024;
 const MAX_CAUGHT_PER_SECOND = 40;
 
-// Only Linux gives each thread its own priority. Elsewhere this would slow down the app.
-if (process.platform === 'linux') {
+/**
+ * Waits until the first connection. On a busy computer, a thread that starts out this low is not
+ * ready yet when an app stops early, and the last steps would be lost.
+ */
+function stepBack(): void {
+  // Only Linux gives each thread its own priority. Elsewhere this would slow down the app.
+  if (process.platform !== 'linux' || isExiting) return;
   try {
-    os.setPriority(0, os.constants.priority.PRIORITY_LOW);
+    // The lowest would hardly get a turn next to an app that hangs on a busy computer.
+    os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL);
   } catch {
     // Some containers forbid it.
   }
 }
 
 const port = parentPort as NonNullable<typeof parentPort>;
-const { origin } = workerData as { readonly origin: number };
+const { gate, origin } = workerData as { readonly gate: Int32Array; readonly origin: number };
 const root = process.env['REPLAYGROUND_ROOT'] ?? process.cwd();
 const id = randomBytes(5).toString('hex');
 let name = process.env['REPLAYGROUND_NAME'] ?? basename(process.cwd());
@@ -60,9 +66,18 @@ let steps: StepEvent[] = [];
 let dropped = 0;
 
 const toApp = (message: FromBackground): void => port.postMessage(message);
-const write = (message: AgentMessage): void => {
-  if (connected) up?.write(`${JSON.stringify(message)}\n`);
+const write = (message: AgentMessage, done?: () => void): void => {
+  if (connected) up?.write(`${JSON.stringify(message)}\n`, done);
 };
+
+let isExiting = false;
+/** True from the first question to the server until the connection is open or given up. */
+let isConnecting = false;
+/** Lets the app end. */
+function openGate(): void {
+  Atomics.store(gate, 0, 1);
+  Atomics.notify(gate, 0);
+}
 
 function hello(): void {
   const info: ProcessInfo = {
@@ -82,8 +97,8 @@ function hello(): void {
 }
 
 function sendSteps(): void {
-  if (!connected || (steps.length === 0 && dropped === 0)) return;
-  write({ dropped, steps, type: 'steps' });
+  if (!connected || (steps.length === 0 && dropped === 0 && !isExiting)) return;
+  write({ dropped, steps, type: 'steps' }, isExiting ? openGate : undefined);
   steps = [];
   dropped = 0;
 }
@@ -145,6 +160,12 @@ function answer(commandId: string, error?: unknown): void {
 /** Sends the original request to the app again, from this thread. */
 function replayRequest(command: Extract<ReplayCommand, { kind: 'request' }>): void {
   const original = unseal(command.sealed) as SealedRequest;
+  // An older version could lose it, and without one the request would go to port 80.
+  if (!Number.isInteger(original.port))
+    return answer(
+      command.commandId,
+      new Error('This request was recorded without its port. Make it once more, then replay it.'),
+    );
   const body =
     command.body === undefined ? Buffer.from(original.body, 'base64') : Buffer.from(command.body);
   const { connection: _, 'transfer-encoding': __, ...headers } = original.headers;
@@ -215,7 +236,12 @@ function onServer(message: ServerMessage): void {
 /** Finds out whether the program on the port knows the key, before it gets anything. */
 function connect(): void {
   const key = readAccessKey();
-  const retry = (): void => void setTimeout(askToConnect, RECONNECT_MS);
+  const retry = (): void => {
+    isConnecting = false;
+    if (isExiting) return openGate();
+    setTimeout(askToConnect, RECONNECT_MS);
+  };
+  isConnecting = true;
   if (key === undefined) return retry();
   let over = false;
   const refused = (): void => {
@@ -270,6 +296,8 @@ function open(proof: string): void {
     if (over) return;
     over = true;
     connected = false;
+    isConnecting = false;
+    if (isExiting) openGate();
     steps = [];
     findHiddenErrors(false);
     // With nobody listening, every hook in the app stops after one check.
@@ -306,9 +334,11 @@ function open(proof: string): void {
           if (!connected) {
             if (message.type !== 'settings') throw new TypeError('Not Replayground');
             connected = true;
+            isConnecting = false;
             up = outgoing;
             hello();
             sendSteps();
+            stepBack();
           }
           onServer(message);
         } catch {
@@ -326,6 +356,11 @@ port.on('message', (message: ToBackground) => {
   switch (message.type) {
     case 'connect':
       return connect();
+    case 'exit':
+      isExiting = true;
+      if (connected) return sendSteps();
+      // The app can no longer answer whether this may connect. It checked before it said this.
+      return isConnecting ? undefined : connect();
     case 'notes': {
       dropped += message.dropped;
       for (const note of message.notes) {

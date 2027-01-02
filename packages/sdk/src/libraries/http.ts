@@ -7,11 +7,13 @@ import { REPLAY_HEADER, type HeldResponse } from '@replayground/protocol';
 import { maskUrl } from '../mask.js';
 import {
   begin,
+  complete,
   current,
   enter,
   fail,
   handleHold,
   isHolding,
+  isProduction,
   isRecording,
   succeed,
   takeHold,
@@ -34,7 +36,8 @@ class Chunks {
   readonly parts: Uint8Array[] = [];
   size = 0;
   add(chunk: unknown): void {
-    if (this.size >= MAX_BODY) return;
+    // One more than fits, so that a body which ends right here is not taken for one that was cut.
+    if (this.size > MAX_BODY) return;
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     if (!(bytes instanceof Uint8Array)) return;
     this.parts.push(bytes);
@@ -60,10 +63,11 @@ interface Incoming {
   /** Kept from the start. Routers such as Express shorten both while they work. */
   readonly method: string;
   readonly url: string;
+  readonly port: number | undefined;
   readonly body: Chunks | undefined;
 }
 const packIncoming = (
-  { request, body, method, url }: Incoming,
+  { request, body, method, port, url }: Incoming,
   statusCode: number | undefined,
 ): unknown[] => [
   method,
@@ -72,15 +76,27 @@ const packIncoming = (
   request.rawHeaders,
   joined(body),
   statusCode,
-  request.socket.localPort,
+  port,
   (body?.size ?? 0) > MAX_BODY,
+  body === undefined || request.complete,
 ];
 
 const open = new WeakMap<ServerResponse, Note<Incoming, number>>();
 /** The visitor may leave before the answer is complete. */
 function onClose(this: ServerResponse): void {
   const note = open.get(this);
-  if (note !== undefined) succeed(note, this.statusCode);
+  // Until the headers are sent, the status is only what Node would have answered.
+  if (note !== undefined) succeed(note, this.headersSent ? this.statusCode : 0);
+}
+
+const ports = new WeakMap<object, number>();
+/** Kept from the start, because a connection forgets its port when it closes. */
+function portOf(server: object, request: IncomingMessage): number | undefined {
+  const known = ports.get(server);
+  if (known !== undefined) return known;
+  const port = request.socket.localPort;
+  if (port !== undefined) ports.set(server, port);
+  return port;
 }
 
 /** Servers of Replayground itself, whose requests are not the app's. */
@@ -89,6 +105,20 @@ export const ignoreServer = (server: object): void => void ours.add(server);
 
 export function watchRequests(): void {
   let seen = false;
+  const announce = (): void => {
+    if (seen) return;
+    seen = true;
+    tell({ name: 'http', type: 'library' });
+  };
+  // Without this, an app that has just restarted could not be asked to replay a request, and one
+  // that hangs in its first request would never have said anything.
+  subscribe('tracing:net.server.listen:asyncEnd', (message) => {
+    const { server } = message as { readonly server: object };
+    // It may have moved to another port.
+    ports.delete(server);
+    const isHttp = server instanceof http.Server || server instanceof https.Server;
+    if (isHttp && !ours.has(server) && !isProduction()) announce();
+  });
   subscribe('http.server.request.start', (message) => {
     if (!isRecording() && !isHolding()) return;
     const { request, response, server } = message as {
@@ -100,10 +130,7 @@ export function watchRequests(): void {
     // Reading the headers makes Node parse them, so it waits unless a replay is due.
     const held = isHolding() ? takeHold(String(request.headers[REPLAY_HEADER])) : undefined;
     if (!isRecording() && held === undefined) return;
-    if (!seen) {
-      seen = true;
-      tell({ name: 'http', type: 'library' });
-    }
+    announce();
     const { method = 'GET', url = '/' } = request;
     const hasBody = method !== 'GET' && method !== 'HEAD';
     if (IGNORED.test(url) || (!hasBody && ASSET.test(url))) {
@@ -113,14 +140,15 @@ export function watchRequests(): void {
     const body = hasBody ? new Chunks() : undefined;
     const note = begin<Incoming, number>(
       'request',
-      { body, method, request, url },
+      { body, method, port: portOf(server, request), request, url },
       packIncoming,
       true,
     );
     if (body !== undefined) {
       const { push } = request;
       request.push = function replaygroundPush(chunk: unknown, encoding?: BufferEncoding) {
-        body.add(chunk);
+        if (chunk === null) complete(note as Note);
+        else body.add(chunk);
         // Node reads the body outside the request's context, which would orphan everything the
         // app does once the body has arrived.
         return within(note as Note, () => push.call(this, chunk, encoding));

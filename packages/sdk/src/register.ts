@@ -22,7 +22,16 @@ import { keepContext } from './libraries/pools.js';
 import { INSIDE_POSTGRES, watchPostgres, watchPostgresClients } from './libraries/postgres.js';
 import { watchIoredis, watchNodeRedis } from './libraries/redis.js';
 import { watchModules } from './loader.js';
-import { handleRows, handleUndo, isProduction, tell, turnOff } from './notes.js';
+import {
+  handleRows,
+  handleUndo,
+  isProduction,
+  recordCrash,
+  sendLastNotes,
+  tell,
+  turnOff,
+  watchRejections,
+} from './notes.js';
 import { NotReadyError, track, undo } from './undo.js';
 import { readRows } from './rows.js';
 
@@ -174,6 +183,9 @@ if (process.env['REPLAYGROUND'] !== '1') {
   watchHttpClient();
   holdFetch();
   watchLogs();
+  process.on('uncaughtExceptionMonitor', (error) => recordCrash(error));
+  watchRejections();
+  process.on('exit', sendLastNotes);
   handleRows(
     (requestId, reads) =>
       void readRows(reads).then((found) => tell({ ...found, requestId, type: 'rows' })),

@@ -1,6 +1,7 @@
 // Runs on the app's own thread, so it only keeps references and times. Reading, masking
 // and sending happen in background.ts.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { inspect } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import type {
   HeldResponse,
@@ -19,6 +20,8 @@ export interface Note<TSource = unknown, TResult = unknown> {
   readonly id: number;
   readonly context: number;
   readonly parent: number;
+  /** The request or job around this step, or the step itself. */
+  readonly root: Note | undefined;
   readonly kind: string;
   readonly start: number;
   readonly source: TSource;
@@ -57,6 +60,8 @@ export type PackedNote = readonly [
 
 export type ToBackground =
   | { readonly type: 'connect' }
+  /** The app stops as soon as `gate` opens. */
+  | { readonly type: 'exit' }
   | { readonly type: 'notes'; readonly notes: readonly PackedNote[]; readonly dropped: number }
   | { readonly type: 'library'; readonly name: string }
   | { readonly type: 'queue'; readonly name: string }
@@ -114,11 +119,21 @@ const FLUSH_MS = 60;
  * While the app is busy, notes wait. Reading them on the other thread at the same moment would
  * take processor cache from the very request that is being recorded.
  */
-const MAX_WAIT_MS = 600;
+const MAX_WAIT_MS = 200;
+/**
+ * The first request or job after a quiet moment is told at once. An app that hangs in it, or that
+ * the system kills, would otherwise leave no sign of it.
+ */
+const QUIET_MS = 250;
 const MAX_BATCH = 500;
 const MAX_WAITING = 5000;
 const MAX_UNREAD = 20;
 const MAX_LOGS = 200;
+/** The newest steps that failed, to know where an error that nobody caught came from. */
+const MAX_FAILURES = 20;
+const COPY_MS = 1000;
+/** The longest that an app waits for its last steps. It goes on as soon as they are sent. */
+const EXIT_WAIT_MS = 3000;
 
 const storage = new AsyncLocalStorage<Note | undefined>();
 let recording = true;
@@ -128,10 +143,15 @@ let dropped = 0;
 let unread = 0;
 let timer: NodeJS.Timeout | undefined;
 let waited = 0;
+let flushedAt = -QUIET_MS;
+/** The step that was told at once. */
+let early: Note | undefined;
 let changes = 0;
 let changesBefore = 0;
 let background: Worker | undefined;
 let failed = false;
+/** Lets the app wait for the thread when it has no more turns of its own. */
+const gate = new Int32Array(new SharedArrayBuffer(4));
 let onReplay: ((command: JobCommand) => void) | undefined;
 let onAddonReplay: ((command: AddonCommand) => void) | undefined;
 let onHold: (() => void) | undefined;
@@ -140,6 +160,7 @@ let onTrack: ((key: string) => void) | undefined;
 let onUndo: ((commandId: string, undo: Undoable) => void) | undefined;
 let disabledAddons: readonly string[] = [];
 const holds = new Map<string, Hold>();
+const failures: Note[] = [];
 
 /** Apps often set this after the SDK has loaded, so it is read again each time. */
 export const isProduction = (): boolean =>
@@ -203,6 +224,7 @@ export function turnOff(): void {
   failed = true;
   recording = false;
   waiting = [];
+  failures.length = 0;
   void background?.terminate();
 }
 
@@ -221,7 +243,7 @@ function start(): Worker | undefined {
       ),
       name: 'replayground',
       resourceLimits: { maxOldGenerationSizeMb: 128 },
-      workerData: { origin: performance.timeOrigin },
+      workerData: { gate, origin: performance.timeOrigin },
     });
     background.on('message', (message: FromBackground) => {
       if (isProduction()) return turnOff();
@@ -286,16 +308,27 @@ export function packError(error: unknown): PackedError {
     ) {
       cause = cause.cause;
     }
-    if (typeof cause !== 'object' || cause === null) return ['Error', text(cause), '', ''];
+    if (typeof cause !== 'object' || cause === null)
+      return [
+        'Error',
+        text(cause) || `The app threw ${cause === '' ? 'an empty text' : String(cause)}`,
+        '',
+        '',
+      ];
     const { name, message, stack, code } = cause as Record<string, unknown>;
-    return [text(name) || 'Error', text(message), text(stack), text(code)];
+    // Something other than an error was thrown, such as `{ status: 400 }`.
+    const said =
+      text(message) || (cause instanceof Error ? '' : inspect(cause, { depth: 2 }).slice(0, 1000));
+    return [text(name) || 'Error', said, text(stack), text(code)];
   } catch {
     return ['Error', 'The error could not be read.', '', ''];
   }
 }
 
-function flush(): void {
+/** `isEarly` is for a step that is told again later, and counted then if it cannot be read. */
+function flush(isEarly = false): void {
   timer = undefined;
+  flushedAt = performance.now();
   if (isProduction()) return turnOff();
   const notes = waiting;
   waiting = [];
@@ -322,7 +355,7 @@ function flush(): void {
         ]);
       } catch {
         // One object that cannot be read must not cost the steps around it.
-        dropped += 1;
+        if (!isEarly || note !== early) dropped += 1;
       }
     }
     unread += 1;
@@ -379,6 +412,7 @@ export function begin<TSource, TResult>(
     id,
     context: parent === undefined ? id : parent.context,
     parent: parent === undefined ? 0 : parent.id,
+    root: parent === undefined ? undefined : (parent.root ?? parent),
     kind,
     start: performance.now(),
     source,
@@ -395,7 +429,25 @@ export function begin<TSource, TResult>(
   };
   if (kind === 'query') note.tracker?.notes.push(note as Note);
   queue(note as Note);
+  if (
+    parent === undefined &&
+    recording &&
+    waiting.length === 1 &&
+    note.start - flushedAt > QUIET_MS
+  ) {
+    early = note as Note;
+    clearTimeout(timer);
+    flush(true);
+  }
   return note;
+}
+
+/** The whole body of a request has arrived. Without it, a replay would send an empty one. */
+export function complete(note: Note): void {
+  queue(note);
+  if (early !== note) return;
+  clearTimeout(timer);
+  flush(true);
 }
 
 export function succeed<TSource, TResult>(note: Note<TSource, TResult>, result?: TResult): void {
@@ -416,6 +468,9 @@ export function fail<TSource, TResult>(
   note.error = error;
   note.result = result;
   queue(note as Note);
+  if (note.root === undefined) return;
+  failures.push(note as Note);
+  if (failures.length > MAX_FAILURES) failures.shift();
 }
 
 export function log(note: Note, stream: 'stdout' | 'stderr', line: string): void {
@@ -423,6 +478,66 @@ export function log(note: Note, stream: 'stdout' | 'stderr', line: string): void
   if (note.logs.length >= MAX_LOGS * 3) return;
   note.logs.push(performance.now(), stream, line.length > 2000 ? line.slice(0, 2000) : line);
   queue(note);
+}
+
+/**
+ * A driver rejects from its connection, which belongs to whoever opened it, maybe long ago. So the
+ * step that failed with this error says better where the error belongs. Some drivers copy it.
+ */
+function rootOf(error: unknown): Note | undefined {
+  const isCopy = (other: unknown): boolean =>
+    error instanceof Error &&
+    other instanceof Error &&
+    'code' in error &&
+    'code' in other &&
+    error.code === other.code &&
+    error.message === other.message;
+  const step =
+    failures.findLast((note) => note.error === error) ??
+    failures.findLast((note) => isCopy(note.error) && performance.now() - note.end < COPY_MS);
+  return step?.root;
+}
+
+/** The rejection that was recorded last. An app that throws it again reports it a second time. */
+let rejected: unknown;
+const packCrash = (isInJob: boolean): unknown[] => [isInJob];
+/** Node calls this before it prints the error. The app still ends, or goes on, as it would have. */
+export function recordCrash(error: unknown, survives = false): void {
+  if (!recording || failed || isProduction()) return;
+  const around = storage.getStore();
+  const owner = rootOf(error);
+  const root = owner ?? around?.root ?? around;
+  if (survives || rejected === undefined || rejected !== error)
+    storage.run(owner ?? around, () =>
+      fail(begin('uncaught', root?.kind === 'job', packCrash), error),
+    );
+  rejected = survives ? error : undefined;
+  // Frameworks listen for these errors and keep the app running, so the request may still end well.
+  if (survives || process.listenerCount('uncaughtException') > 0) return;
+  // Zero stands for a request that never got an answer.
+  if (root !== undefined)
+    fail(root, root.kind === 'job' ? error : 'The app stopped before it answered', 0);
+}
+/**
+ * Node says nothing about a rejection that the app listens for, as Next.js does. A listener of our
+ * own would change what Node does without one, so this only looks on.
+ */
+export function watchRejections(): void {
+  const { emit } = process;
+  process.emit = function replaygroundEmit(this: NodeJS.Process, name: string, ...rest: unknown[]) {
+    const isHandled = name === 'unhandledRejection' && process.listenerCount(name) > 0;
+    if (isHandled) recordCrash(rest[0], true);
+    return (emit as (...args: unknown[]) => boolean).call(this, name, ...rest);
+  } as typeof process.emit;
+}
+/** The thread ends together with the app, so the app waits until the last steps are on their way. */
+export function sendLastNotes(): void {
+  if (failed || !recording || isProduction()) return;
+  if (waiting.length === 0 && unread === 0) return;
+  clearTimeout(timer);
+  flush();
+  tell({ type: 'exit' });
+  Atomics.wait(gate, 0, 0, EXIT_WAIT_MS);
 }
 
 /** Jobs are read as JSON by the worker anyway, so this is the exact data it will get. */

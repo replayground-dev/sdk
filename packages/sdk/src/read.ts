@@ -1,4 +1,5 @@
 // Turns a packed note into the step the window shows. Runs on the background thread.
+import { stripVTControlCharacters } from 'node:util';
 import {
   brotliDecompressSync,
   constants,
@@ -43,8 +44,20 @@ export interface SealedRequest {
 }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
-const decode = (value: unknown): string =>
-  value instanceof Uint8Array ? new TextDecoder().decode(value) : '';
+/** Pictures, archives and the like would be pages of boxes. A form with a file is read as a form. */
+function decode(value: unknown): string {
+  if (!(value instanceof Uint8Array)) return '';
+  const isBinary = value.subarray(0, 1000).includes(0) && !(value[0] === 45 && value[1] === 45);
+  return isBinary ? 'Binary data' : new TextDecoder().decode(value);
+}
+/** `/%D7%A9` as the person typed it. What means something in an address stays as it is. */
+function readable(path: string): string {
+  try {
+    return decodeURI(path).replace(/[\p{C}\p{Z}]/gu, encodeURIComponent);
+  } catch {
+    return path;
+  }
+}
 
 export function humanName(name: string): string {
   const words = name
@@ -56,7 +69,8 @@ export function humanName(name: string): string {
 }
 
 /** Where a Next.js app may be. The project's root is not always the folder it runs in. */
-const folders = [process.cwd(), process.env['REPLAYGROUND_ROOT'] ?? process.cwd()];
+const cwd = process.cwd();
+const folders = [cwd, process.env['REPLAYGROUND_ROOT'] ?? process.cwd()];
 
 /** SQL repeats, so each distinct text is described once. */
 const described = new Map<string, QueryDescription & { readonly sql: string }>();
@@ -66,7 +80,10 @@ function describe(sql: string, isMysql: boolean): QueryDescription & { readonly 
   const known = described.get(key);
   if (known !== undefined) return known;
   if (described.size > 2000) described.clear();
-  const result = { ...describeQuery(isMysql ? fromMysql(sql) : sql), sql: maskSql(sql, isMysql) };
+  const query = describeQuery(isMysql ? fromMysql(sql) : sql);
+  // A title that is the SQL itself has to look like it.
+  const title = isMysql ? query.title.replaceAll(/\$\d+/gu, '?') : query.title;
+  const result = { ...query, sql: maskSql(sql, isMysql), title };
   described.set(key, result);
   return result;
 }
@@ -127,6 +144,7 @@ function readRequest([
   statusCode,
   port,
   cut,
+  isWhole,
 ]: readonly unknown[]): Read {
   const headers = requestHeaders(rawHeaders);
   const replayId = headers[REPLAY_HEADER];
@@ -136,7 +154,7 @@ function readRequest([
   const shown = maskUrl(text(url));
   const sent = decode(body);
   const payload = maskBody(sent, text(headers['content-type']));
-  const path = shown.split('?')[0] ?? '';
+  const path = readable(shown.split('?')[0] ?? '');
   const action = isRead ? undefined : actionName(headers, sent, folders);
   const name =
     action === undefined
@@ -158,12 +176,15 @@ function readRequest([
     method: text(method),
     title: name ?? `${text(method)} ${path}`,
     url: shown,
-    ...(typeof statusCode === 'number' ? { statusCode } : {}),
+    ...(typeof statusCode === 'number' && statusCode > 0 ? { statusCode } : {}),
     ...(payload === '' ? {} : { payload }),
     ...(click === undefined ? {} : { click }),
     ...(typeof replayId === 'string' ? { replayId } : {}),
-    // A body that was cut off cannot be sent again.
-    ...(cut === true || typeof statusCode !== 'number' ? {} : { sealed: seal(original) }),
+    // A body that was cut off, or that never arrived in full, cannot be sent again. Without a port,
+    // the request would reach another program.
+    ...(cut === true || isWhole !== true || typeof port !== 'number'
+      ? {}
+      : { sealed: seal(original) }),
   };
 }
 
@@ -283,6 +304,12 @@ const READERS: Readonly<Record<string, Reader>> = {
       title: maskText(text(subject)) || 'Email with no subject',
     };
   },
+  uncaught: ([isInJob]) => ({
+    kind: 'custom',
+    layer: isInJob === true ? 'worker' : 'web',
+    title: 'Uncaught error',
+    uncaught: true,
+  }),
   custom([title, data, layer, addon, icon, details, replayId, replay]) {
     return {
       kind: 'custom',
@@ -312,7 +339,8 @@ function maskDetail(detail: Detail): Detail {
       };
     case 'code':
       return {
-        code: maskSql(String(detail.code)),
+        // It may be in any language, where a dot does not make a value the name of a column.
+        code: maskText(maskSql(String(detail.code))),
         type: 'code',
         ...(detail.language === undefined ? {} : { language: String(detail.language) }),
       };
@@ -343,6 +371,61 @@ export function readError([name, message, stack, code]: PackedError): CapturedEr
   };
 }
 
+const NAMED = /(?:^|\s)((?:[A-Z]\w{0,80})?(?:Error|Exception))(?: \[(\w{1,80})\])?: ?(.*)$/u;
+/** Frameworks shorten the paths that they print. */
+const SHORT_PATH =
+  /(\(|\bat (?:async )?)(?!node:|file:|[\w.]+:\/\/|\/|[A-Z]:\\)([^\s():]+:\d+:\d+\)?)$/u;
+/** The error inside one entry of the log: a printed stack, or the JSON of loggers such as pino. */
+function loggedError(entry: string): PackedError | undefined {
+  const plain = stripVTControlCharacters(entry);
+  if (plain.startsWith('{')) {
+    try {
+      const { err, error = err } = JSON.parse(plain) as Record<string, unknown>;
+      const { code, message, name, stack, type } = (error ?? {}) as Record<string, unknown>;
+      if (typeof message !== 'string' || typeof stack !== 'string') return undefined;
+      return [text(type ?? name) || 'Error', message, stack, text(code)];
+    } catch {
+      return undefined;
+    }
+  }
+  const lines = plain.split('\n');
+  const isFrame = (line: string | undefined): boolean => /^\s+at \S/u.test(line ?? '');
+  const from = lines.findIndex(isFrame);
+  const start = lines.slice(0, Math.max(0, from)).findIndex((line) => NAMED.test(line));
+  const named = NAMED.exec(lines[start] ?? '');
+  if (named === null) return undefined;
+  const name = named[2] ?? named[1] ?? 'Error';
+  const message = [named[3] ?? '', ...lines.slice(start + 1, from)].join('\n').trim();
+  let end = from;
+  while (isFrame(lines[end])) end += 1;
+  const frames = lines
+    .slice(from, end)
+    .map((line) => line.replace(SHORT_PATH, (_, before, path) => `${before}${cwd}/${path}`));
+  return [name, message, [`${name}: ${message}`, ...frames].join('\n'), ''];
+}
+/** What `console.error` makes of an object that is no error, such as `{ status: 400 }`. */
+function loggedObject(entry: string): string | undefined {
+  const plain = stripVTControlCharacters(entry)
+    .trim()
+    .replace(/^\u2a2f\s*/u, '');
+  // The JSON of a logger has no space after the first bracket, and is often no failure.
+  return /^(?:[A-Z]\w* )?\{\s/u.test(plain) ? maskText(plain).slice(0, 1000) : undefined;
+}
+/** A framework answers 500 and prints why. That says more than the number. */
+function whyItAnswered(only: PackedError, logs: readonly unknown[] = []): PackedError | undefined {
+  for (let index = logs.length - 1; index >= 2; index -= 3) {
+    const found = loggedError(text(logs[index]));
+    if (found !== undefined) return found;
+  }
+  for (let index = logs.length - 1; index >= 2; index -= 3) {
+    const found = logs[index - 1] === 'stderr' ? loggedObject(text(logs[index])) : undefined;
+    // It may have another reason, so this says what is known and no more.
+    if (found !== undefined)
+      return [only[0], `${only[1]}, after the app printed ${found}`, only[2], only[3]];
+  }
+  return undefined;
+}
+
 export const stepId = (process: string, id: number): string => `${process}-${id}`;
 
 export function readNote(note: PackedNote, process: string, origin: number): StepEvent | undefined {
@@ -353,6 +436,9 @@ export function readNote(note: PackedNote, process: string, origin: number): Ste
   // Drivers look up column types in the catalogue on first use.
   if (read.table?.startsWith('pg_') === true) return undefined;
   const { retryAt, ...rest } = read;
+  const isOnlyStatus = kind === 'request' && Number(read.statusCode) >= 500;
+  const reason =
+    error === undefined || !isOnlyStatus ? error : (whyItAnswered(error, logs) ?? error);
   const lines: LogLine[] = [];
   for (let index = 0; logs !== undefined && index + 2 < logs.length; index += 3) {
     lines.push({
@@ -370,7 +456,7 @@ export function readNote(note: PackedNote, process: string, origin: number): Ste
     status: end === 0 ? 'running' : error === undefined ? 'ok' : 'failed',
     ...(parent === 0 ? {} : { parentId: stepId(process, parent) }),
     ...(end === 0 ? {} : { endedAt: origin + end }),
-    ...(error === undefined ? {} : { error: readError(error) }),
+    ...(reason === undefined ? {} : { error: readError(reason) }),
     ...(lines.length === 0 ? {} : { logs: lines }),
     ...(held ? { held } : {}),
   };
